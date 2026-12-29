@@ -93,7 +93,7 @@ Berisha \cite{berisha2025cvpr}$^{\ddagger}$ & DeiT-B & N/A  & 98\%           & $
 }
 \end{table}
 
-\textbf{Vision MoE training.} V-MoE \cite{riquelme2021vmoe} demonstrated that sparse patch routing matches dense quality at $\sim$50\% active compute for 15B-parameter ViTs. AdaMV-MoE \cite{chen2023adamvmoe} showed late transformer layers benefit most from expertization, which agrees with our small-rank results (Table~\ref{tab:ablation}). DynamicViT \cite{rao2021dynamicvit} and A-ViT \cite{yin2022avit} achieve token-level sparsification via halting gates, complementary to our FFN-level approach.
+\textbf{Vision MoE training.} V-MoE \cite{riquelme2021vmoe} demonstrated that sparse patch routing matches dense quality at $\sim$50\% active compute for 15B-parameter ViTs. AdaMV-MoE \cite{chen2023adamvmoe} showed late transformer layers benefit most from expertization, which matches our small-rank results only when the calibration images cover the test classes (Section~\ref{sec:discussion}). DynamicViT \cite{rao2021dynamicvit} and A-ViT \cite{yin2022avit} achieve token-level sparsification via halting gates, complementary to our FFN-level approach.
 
 \textbf{MoE runtime systems.} TUTEL \cite{hwang2023tutel} achieves 3.11$\times$ speedup via 2D all-to-all on 128 GPUs. Brainstorm \cite{brainstorm2023} shows profile-guided dispatch yields 5$\times$ speedup over DeepSpeed for SwinV2-MoE. Lancet \cite{lancet2024} reduces non-overlapping communication by 77\% via whole-graph overlap. These systems target high-bandwidth multi-GPU clusters; CLEAR-MoE studies the single-consumer-GPU regime where bandwidth is 3--18$\times$ lower.
 
@@ -248,7 +248,7 @@ L10 & Composite & 1,3,4,5,6,11 & 86.96\% & $-$0.20 & 83.24\% & $-$3.92 \\
 }
 \end{table}
 
-At default ranks the choice of layers does not matter: no policy differs significantly from dense ($p \geq 0.28$). At small ranks it matters more than any other setting. The first six layers lose 20.56\,pp, while the last six gain 2.32\,pp over dense ($p<0.001$). We suspect that this gain is calibration bias, since the calibration images come from the same ten classes as the test images; we did not test this. \textbf{The composite score does not find the best layers.} L10 loses 3.92\,pp, 6.24\,pp worse than simply taking the last six. Across the 12 selections at small ranks, accuracy follows the mean depth of the selected layers (Spearman $\rho{=}0.82$, $p{=}0.001$), not their mean composite score ($\rho{=}0.22$, $p{=}0.48$). The score does exclude block~0, which is part of the three worst selections (L2, L5, L8).
+At default ranks the choice of layers does not matter: no policy differs significantly from dense ($p \geq 0.28$). At small ranks it matters more than any other setting. The first six layers lose 20.56\,pp, while the last six gain 2.32\,pp over dense ($p<0.001$). This gain is calibration bias. We calibrated on 100 images from five of the ten classes, tested on the other five, and swapped the halves. With the last six layers at small ranks, D6 on DeiT-S gains 2.0\,pp on the calibrated classes and loses 13.4\,pp on the others (mean of three splits); DeiT-T and ViT-S lose 15.9 and 51.3\,pp on the others. \textbf{The best layers depend on the calibration classes.} In Table~\ref{tab:ablation}, L10 loses 3.92\,pp, 6.24\,pp worse than the last six. On classes missing from calibration the order reverses: the composite selection loses 8.7\,pp and the last six 14.1\,pp (one split). Across the 12 selections at small ranks, accuracy follows the mean depth of the selected layers (Spearman $\rho{=}0.82$, $p{=}0.001$), not their mean composite score ($\rho{=}0.22$, $p{=}0.48$). The score does exclude block~0, which is part of the three worst selections (L2, L5, L8).
 
 \subsection{Dispatch Strategy Benchmark}
 
@@ -393,12 +393,12 @@ ViT-B/16 & 89.45\% & $-$28.79$\pm$9.93 & $-$3.52$\pm$1.02 & $-$3.58$\pm$1.11 & $
 \textbf{Practical design guidelines.}
 \emph{When to use CLEAR-MoE.} In its present form it is a tool for studying post-training expert extraction, not for acceleration. It converts the evaluated DeiT and ViT backbones with 200 calibration images and no fine-tuning, but the result is slower than the dense model on the GPU we tested.
 
-\emph{Choosing $E$, $r$ and the layers.} For dense-level accuracy on DeiT-Small, use $r \geq 128$; cluster-specific experts then bring no measurable benefit over unspecialized ones. For stronger compression, use cluster-specific experts, 8--16 of them, at least 100--200 calibration images, and late layers rather than the composite selection.
+\emph{Choosing $E$, $r$ and the layers.} For dense-level accuracy on DeiT-Small, use $r \geq 128$; cluster-specific experts then bring no measurable benefit over unspecialized ones. For stronger compression, use cluster-specific experts, 8--16 of them, and at least 100--200 calibration images that cover the classes seen in use. Late layers are the better choice only under that condition.
 
 \emph{Choosing the dispatch backend.} Use Grouped dispatch. It was the fastest backend at every imbalance level on the RTX\,4070\,Ti\,SUPER, and at 80\% imbalance on the GTX\,960. cuBLAS was faster only on the GTX\,960 with balanced load. Naive dispatch is a reference implementation only.
 
 \textbf{Limitations.}
-\emph{Backbone and dataset scope.} All results use Imagenette, whose ten classes also supply the calibration images; the gain over dense at small ranks in late layers suggests that this favours the converted models. ViT-L, ImageNet-1K, and hierarchical backbones (Swin, ConvNeXt) are not evaluated. $p$-values are not corrected for multiple comparisons, and the hyperparameter and layer studies use one seed.
+\emph{Backbone and dataset scope.} All results use Imagenette, whose ten classes also supply the calibration images. This favours the converted models at small ranks. At default ranks with composite layers, D6 stays within 0.2\,pp of dense on classes missing from calibration (DeiT-S, DeiT-B and ViT-S, one split). ViT-L, ImageNet-1K, and hierarchical backbones (Swin, ConvNeXt) are not evaluated. $p$-values are not corrected for multiple comparisons, and the hyperparameter and layer studies use one seed.
 
 \emph{Hardware and compute.} Model latency is measured on one GPU with PyTorch eager execution. Multi-device projections are simulated (PCIe Gen3$\times$16), not measured NCCL runs.
 
@@ -412,7 +412,7 @@ CLEAR-MoE converts pretrained ViTs into mixture-of-experts models with 200 calib
 
 \textbf{Latency finding.} CLEAR-MoE is slower than dense in every setting we measured: 1.54$\times$ at batch size 8 and 1.11$\times$ at 128 for DeiT-Small at default ranks. Reducing multiplications in fc2 alone is not enough, because fc1 stays dense and routing adds its own cost.
 
-\textbf{Future directions.} Compress fc1 as well, since it holds half of the FFN multiplications. Replace the composite score by a criterion that predicts accuracy at small ranks. Evaluate on ImageNet-1K, with calibration images that do not favour the test classes, and on ViT-L and hierarchical backbones (Swin, ConvNeXt). Implement fused router-dispatch kernels to reduce the routing overhead.
+\textbf{Future directions.} Compress fc1 as well, since it holds half of the FFN multiplications. Find a layer-selection criterion that holds for classes outside the calibration set. Evaluate on ImageNet-1K, with calibration images that do not favour the test classes, and on ViT-L and hierarchical backbones (Swin, ConvNeXt). Implement fused router-dispatch kernels to reduce the routing overhead.
 
 
 %â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€

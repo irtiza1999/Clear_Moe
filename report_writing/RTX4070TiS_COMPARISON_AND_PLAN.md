@@ -12,7 +12,7 @@ New numbers: `experiments/gpu_comparison.py`, `experiments/pilot_group_sparsity.
 3. **After the fixes, the method works as described, but saves almost nothing at default ranks.** Accuracy stays within 0.51 pp of dense on all five backbones (p >= 0.13), at 0.97x the FFN arithmetic, and it is still 4-61% slower than dense at batch 32 and 128 (Section 3.3).
 4. **The central finding of the paper reverses.** The shared basis alone loses 0.5-6.6 pp; the residual experts restore it. With small ranks, routing matters on three of five backbones with the last 6 layers, and on four of five with composite-selected layers (three seeds).
 5. **Disjoint experts still lose a lot** when routed correctly: -7.9 pp on DeiT-S and -38.0 pp on DeiT-B.
-6. **There is a promising next step.** Experts that skip neurons run 25% of the neurons in the last 6 layers at +0.05 pp (DeiT-B) and -1.27 pp (DeiT-S) in a pilot (Section 6).
+6. **There is a promising next step.** Experts that skip neurons run 25% of the neurons in the last 6 layers at +0.05 pp (DeiT-B) and -1.27 pp (DeiT-S) in a pilot (Section 6). **Follow-up: this holds only for classes covered by calibration (Section 6.1).**
 
 ## 2. Hardware
 
@@ -186,7 +186,7 @@ What this shows:
 - **Routing helps on three of five backbones, only at small ranks.** On DeiT-S at ranks 64 and 128 it is slightly worse than unspecialised experts.
 - **The layers matter.** With composite-selected layers and three seeds, D6 beats D4 on four of five backbones: DeiT-T +8.12, ViT-S +3.08, DeiT-S +1.83, ViT-B +1.34 pp. DeiT-B shows no difference. These are the numbers in the updated paper.
 - **D5 is a misleading control.** It sends tokens to experts fitted for other clusters, which overstates the value of the router. Use D4.
-- **DeiT-S beating dense by up to 1.5 pp is probably not a real improvement.** Calibration and test images share the same 10 classes, so the experts may learn a preference for those classes. ImageNet-1K will show this.
+- **DeiT-S beating dense by up to 1.5 pp is probably not a real improvement.** Calibration and test images share the same 10 classes, so the experts may fit those classes only. A later test confirmed this: with small ranks in the last 6 layers, D6 loses 13-51 pp on classes missing from calibration ([three-seed study](CALIBRATION_BIAS.md)).
 
 ### 5.4 Paper text that was changed
 
@@ -202,7 +202,7 @@ What this shows:
 | Cross-backbone table | Dense ViT-S 76.23, ViT-B 85.38 | 84.00 and 89.45 |
 | Latency text | About 1.5x dense arithmetic, parity on fast memory | Published code only. The corrected layer needs 0.97x at default ranks, but is still slower than dense |
 
-All tables were regenerated with `experiments/paper_tables.py` (raw results in `outputs/paper_tables/`, gitignored). Two new findings: at small ranks the choice of layers changes DeiT-S accuracy by 22.9 pp, and the composite score does not pick the best layers (-3.92 pp against +2.32 pp for the last 6).
+All tables were regenerated with `experiments/paper_tables.py` (raw results in `outputs/paper_tables/`, gitignored). Two new findings: at small ranks the choice of layers changes DeiT-S accuracy by 22.9 pp, and the composite score does not pick the best layers (-3.92 pp against +2.32 pp for the last 6). The second finding reverses on classes missing from calibration (composite -8.7 pp, last 6 -14.1 pp, one split), and the paper now says so.
 
 ## 6. Pilot: experts that skip work
 
@@ -221,6 +221,59 @@ Limits:
 - This is an accuracy simulation. No fast kernel exists yet, so it proves nothing about speed.
 - One seed. Early layers do not tolerate skipping, so layer selection matters.
 
+### 6.1 Speed gate: accuracy
+
+**Accuracy passes only when calibration covers the test classes.** Section 6.2 has the speed results.
+
+In the new version (`clear_moe/skip_experts.py`) each token goes to one expert holding a subset of the neurons, so fc1 and fc2 both shrink. Everything is fitted in closed form on the 200 calibration images. "Static" is one pruned FFN for all tokens with the same refit. DeiT-S, fp16, one seed, change from dense in pp:
+
+| Layers | Neurons kept | Experts | Test set (3,925 images) | Classes in calibration | Classes missing from calibration |
+|---|---:|---:|---:|---:|---:|
+| Last 6 | 50% | 16 | +0.54 | +0.9 | -6.1 |
+| Last 6 | 25% | static | -0.66 | +0.3 | -22.2 |
+| Last 6 | 25% | 16 | +0.28 | 0.0 | -13.1 |
+| Last 10 | 25% | static | -4.51 | +0.6 | -42.5 |
+| Last 10 | 25% | 4 | -1.68 | -0.2 | -33.3 |
+| Last 10 | 25% | 16 | -2.22 | -0.5 | -19.9 |
+| Last 10 | 12.5% | 16 | -3.36 | -0.1 | -35.8 |
+
+The last two columns use 1,000 held-out training images: calibrate on five classes, test on both halves, then swap. Ridge is 0.1 for the last 10 layers and 1 for the last 6 there, and 0.1 on the test set.
+
+- **Only the last-6 versions stay within 1 pp on the test set.** Ten layers looked fine on the 1,000 held-out images but fail on the test set.
+- **Routing beats static pruning**: +0.94 pp for the last 6 layers (p = 0.015), +2.8 pp with 4 experts for the last 10 (p < 0.001). For the last 6 layers, static pruning also passes and is simpler and cheaper.
+- **No version tested is within 1 pp on classes missing from calibration.** The best loses 6.1 pp. A stronger ridge (100) did not help.
+- **Equal-size groups (no CPU sync) depend on the batch.** With 25% of the neurons, the change is -0.33 pp in mixed batches but -3.57 pp in batches sorted by class. With 50% it is +0.43 and -0.92 pp.
+- **Not tested:** DeiT-B, more seeds, and calibration images from many classes. Five classes is an extreme case, so ImageNet-1K calibration may do much better.
+
+Reproduce with `python -m experiments.speed_gate test|bias|latency`.
+
+### 6.2 Speed gate: time (partial)
+
+**So far, static pruning passes the gate and routing does not.** DeiT-S, last 6 layers, fp16, batch 32, time relative to dense (median of three runs, each between two dense runs). Accuracy is the test-set change in pp, in mixed batches of 64:
+
+| Neurons kept | Version | Time | Speedup | Accuracy |
+|---:|---|---:|---:|---:|
+| 25% | **Static pruning, no routing** | 0.81x | **1.24x** | **-0.66** |
+| 25% | 16 experts, one at a time | 2.35x | 0.43x | +0.28 |
+| 25% | 16 experts, equal groups by repeated sorting | 3.69x | 0.27x | -0.33 |
+| 50% | 16 experts, one at a time | 2.22x | 0.45x | +0.54 |
+
+Those routed versions run the experts one by one. The planned batched version (one sort, one batched multiplication, router balanced on calibration data) now exists and matches a token-by-token loop, but **is not timed yet**. Its accuracy:
+
+| Neurons kept | Experts | Mixed batches | Batches sorted by class | Against static pruning |
+|---:|---:|---:|---:|---:|
+| 25% | 4 | -0.31 | -2.22 | +0.36 (p = 0.33) |
+| 25% | 8 | -1.78 | -6.70 | -1.12 (p = 0.004) |
+| 25% | 16 | -2.65 | -8.69 | -1.99 (p < 0.001) |
+| 12.5% | 4 | -2.52 | -4.66 | -0.79 (p = 0.024) |
+| 12.5% | 16 | -3.52 | -12.41 | -1.78 (p < 0.001) |
+
+- **The batched version has no accuracy advantage over static pruning.** Equal groups push tokens to experts that were not fitted for them, and more experts make this worse.
+- **It cannot be faster than static pruning with the same neurons,** which does the same multiplications without routing.
+- **Not measured:** batch 128, fp32 and every batched version. Another GPU job started during the first run.
+- The static result has the same limit as the rest: -22 pp on classes missing from calibration.
+
+
 ## 7. Plan
 
 **New claim to test:** a frozen ViT can be converted, with 200 images and no gradient training, into an MoE that is faster in wall-clock time on consumer GPUs.
@@ -230,7 +283,7 @@ This is a real gap. [D2DMoE](https://arxiv.org/html/2310.04361v4) reports up to 
 | Step | Work | Done when |
 |---|---|---|
 | 1. Repair | **Code, tests, README and paper done.** Left: ADE20K run | Paper matches the corrected results |
-| 2. Speed gate | Build the group-expert FFN that skips fc1 and fc2 work: fixed-capacity routing with no CPU sync, batched GEMM over groups, fp16 | **At least 1.15x faster than dense at batch 32 or more, within 1 pp.** If it fails, stop and write up why. The ceiling for 25% of neurons in the last 6 layers is about 1.2-1.3x, so routing must be almost free |
+| 2. Speed gate | Build the group-expert FFN that skips fc1 and fc2 work: fixed-capacity routing with no CPU sync, batched GEMM over groups, fp16 | **At least 1.15x faster than dense at batch 32 or more, within 1 pp.** If it fails, stop and write up why. The ceiling for 25% of neurons in the last 6 layers is about 1.2-1.3x, so routing must be almost free. **Status: static pruning passes on calibrated classes; routing has not passed, batched timing pending (Sections 6.1-6.2)** |
 | 3. ImageNet-1K | 50,000 validation images, DeiT-S/B and ViT-S/B, 3 calibration seeds, paired tests | Accuracy-latency curves for each backbone |
 | 4. Layer budget | Give each layer its own share of neurons, using measured per-layer damage in place of the current score | Beats "last 6 layers" at equal latency |
 | 5. Hardware study | Same code on the GTX 960 and this GPU: fp32/fp16, batch 1-128, energy per image, measured roofline | Shows where routing starts to pay off on each GPU |
