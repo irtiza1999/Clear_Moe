@@ -60,7 +60,10 @@ def evaluate_classification(
     model.eval()
     correct = {k: 0 for k in top_k}
     total = 0
-    needs_mapping = None
+    dataset = dataloader.dataset
+    while isinstance(dataset, torch.utils.data.Subset):
+        dataset = dataset.dataset
+    is_imagenette = getattr(dataset, "is_imagenette", False)
 
     for images, targets in tqdm(dataloader, desc="Evaluating classification"):
         images = images.to(device)
@@ -70,11 +73,7 @@ def evaluate_classification(
         if hasattr(outputs, "logits"):
             outputs = outputs.logits
 
-        # Detect mapping need on first batch
-        if needs_mapping is None:
-            needs_mapping = (outputs.shape[1] == 1000 and targets.max() < 10)
-
-        if needs_mapping:
+        if is_imagenette and outputs.shape[1] == 1000:
             mapped_targets = torch.tensor(
                 [IMAGENETTE_TO_IMAGENET.get(t.item(), t.item()) for t in targets],
                 device=device,

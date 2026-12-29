@@ -9,8 +9,9 @@ model:
 
 data:
   task: classification
-  dataset: imagenette
-  calib_size: 2000
+  dataset: imagenet
+  imagenet_dir: data/imagenet  # Override with IMAGENET_ROOT
+  calib_size: 200
   val_batch_size: 2           # Smaller batch — DeiT-B is 86M params
   num_workers: 2
   pin_memory: true

@@ -3,6 +3,7 @@ Runs behind the paper's sensitivity, layer-policy and cross-backbone tables.
 
   python -m experiments.paper_tables policies|sweeps|calib       # DeiT-S, may run in parallel
   python -m experiments.paper_tables backbone --backbone vit_small
+  python -m experiments.paper_tables bias --backbone vit_small   # calibrate on 5 classes, test on the other 5
   python -m experiments.paper_tables timing                      # last, needs the GPU to itself
 
 Needs `python -m experiments.gpu_comparison cache` first; timing also needs its `accuracy --backbone deit_small`.
@@ -49,6 +50,7 @@ class Setup:
         pc = self.base.pretrained_cfg
         self.stats = dict(mean=pc["mean"], std=pc["std"])
         self.vx, vy = torch.load(CACHE / "val_0.9.pt")
+        self.label = vy
         self.y = torch.tensor([IMAGENETTE_TO_IMAGENET[int(t)] for t in vy])
         self.infos = get_ffn_layers(self.base, CFG)
         self.dense = self.correct(self.base)
@@ -59,10 +61,13 @@ class Setup:
         torch.cuda.empty_cache()
         return predict(model, self.vx, **self.stats).argmax(1) == self.y
 
-    def calibrate(self, n=200, seed=42):
+    def calibrate(self, n=200, seed=42, classes=None):
         set_seed(seed)
         self.seed = seed
-        idx = torch.randperm(len(self.train), generator=torch.Generator().manual_seed(seed))[:n].tolist()
+        idx = torch.randperm(len(self.train), generator=torch.Generator().manual_seed(seed))
+        if classes is not None:
+            idx = idx[torch.isin(torch.tensor(self.train.targets)[idx], torch.tensor(classes))]
+        idx = idx[:n].tolist()
         x, y = (torch.cat(v) for v in zip(*DataLoader(Subset(self.train, idx), batch_size=50, num_workers=4)))
         bs = BACKBONES[self.backbone][1]
         calib = [(norm(a, **self.stats), b) for a, b in zip(x.split(bs), y.split(bs))]
@@ -194,6 +199,35 @@ def backbone(s):
             triple(s, layers, tag, rank=rank)
 
 
+def bias(s):
+    """Change from dense on test classes that were, and were not, among the calibration classes (100 images each time)."""
+    diffs = {}
+    for classes in (list(range(5)), list(range(5, 10)), None):
+        s.calibrate(100, classes=classes)
+        seen = torch.isin(s.label, torch.tensor(classes)) if classes else None
+        for layers, strategy in (("composite", "score_top_k"), ("last6", "last_half")):
+            sel = s.pick(strategy)
+            names = [x.name for x in sel]
+            for tag, rank in (("default", None), ("small", s.infos[0].hidden_dim // 12)):
+                models = {"D1": s.basis_only(names, rank)}
+                plain = s.extract(sel, random_grouping=True, shared_basis_rank=rank)
+                models["D4"] = s.moe(plain, {n: RandomRouter(4) for n in names})
+                exp = s.extract(sel, shared_basis_rank=rank)
+                models["D6"] = s.moe(exp, s.routers(exp))
+                for cfg, modules in models.items():
+                    d = s.correct(s.model(modules)).float() - s.dense.float()
+                    row = diffs.setdefault(f"{cfg} {tag} {layers}", {"seen": [], "unseen": [], "all_classes": []})
+                    if classes is None:
+                        row["all_classes"].append(d)
+                    else:
+                        row["seen"].append(d[seen])
+                        row["unseen"].append(d[~seen])
+        print("calibrated on", classes or "all classes", flush=True)
+    for label, parts in diffs.items():
+        s.rows.append(dict(label=label, **{k: 100 * torch.cat(v).mean().item() for k, v in parts.items()}))
+        print(s.backbone, s.rows[-1], flush=True)
+
+
 def timing():
     """
     p50 of the saved DeiT-S models: paper protocol (batch 8) and batch 128, fp32, three shuffled repeats.
@@ -249,7 +283,7 @@ def timing():
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("study", choices=("policies", "sweeps", "calib", "backbone", "timing"))
+    ap.add_argument("study", choices=("policies", "sweeps", "calib", "backbone", "bias", "timing"))
     ap.add_argument("--backbone", choices=list(BACKBONES), default="deit_small")
     a = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
@@ -258,6 +292,6 @@ if __name__ == "__main__":
     else:
         t0, s = time.time(), Setup(a.backbone)
         s.rows = []
-        dict(policies=policies, sweeps=sweeps, calib=calib, backbone=backbone)[a.study](s)
-        s.save(a.study if a.study != "backbone" else f"backbone_{a.backbone}")
+        dict(policies=policies, sweeps=sweeps, calib=calib, backbone=backbone, bias=bias)[a.study](s)
+        s.save(f"{a.study}_{a.backbone}" if a.study in ("backbone", "bias") else a.study)
         print(f"finished {time.time() - t0:.0f}s")

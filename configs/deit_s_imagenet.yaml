@@ -10,9 +10,9 @@ model:
 
 data:
   task: classification
-  dataset: imagenette         # Use 'imagenette' for dev, 'imagenet' for full eval
-  # imagenet_dir: /path/to/imagenet  # Set this for full ImageNet-1K
-  calib_size: 2000            # Calibration subset size (reduced for GTX 960)
+  dataset: imagenet
+  imagenet_dir: data/imagenet  # Override with IMAGENET_ROOT
+  calib_size: 200
   val_batch_size: 4           # Small batch for limited VRAM
   num_workers: 2
   pin_memory: true

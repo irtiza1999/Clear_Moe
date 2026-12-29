@@ -14,6 +14,7 @@ Designed for limited VRAM (GTX 960 with 2-4GB):
 
 import os
 import logging
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -87,6 +88,8 @@ def get_eval_dataloader(config: Dict, transform=None) -> DataLoader:
     num_workers = data_cfg.get("num_workers", 2)
 
     dataset = _load_dataset(dataset_name, split="val", config=config, transform=transform)
+    # A sorted ImageNet loader also starts with labels below ten.
+    dataset.is_imagenette = dataset_name == "imagenette"
 
     loader = DataLoader(
         dataset,
@@ -131,7 +134,6 @@ def _load_imagenette(split: str, transform, config: Dict) -> Dataset:
     Tries multiple strategies:
     1. Direct URL tarball download + ImageFolder
     2. HuggingFace datasets with multiple dataset names
-    3. CIFAR-100 fallback
     """
     import tarfile
     import urllib.request
@@ -198,9 +200,18 @@ def _load_imagenette(split: str, transform, config: Dict) -> Dataset:
         except Exception:
             continue
 
-    # Strategy 4: Fallback to CIFAR-100
-    logger.warning("All Imagenette sources failed. Falling back to CIFAR-100")
-    return _load_cifar100(split, transform)
+    raise RuntimeError("Imagenette could not be loaded. Check data.data_dir or download the dataset.")
+
+
+def validate_imagenet_split(dataset, split: str):
+    """ImageFolder assigns indices alphabetically. Check they match all 1K logits."""
+    from timm.data import ImageNetInfo
+    if dataset.classes != ImageNetInfo().label_names():
+        raise ValueError(f"ImageNet-1K {split} requires 1,000 canonical synset folders")
+    if split == "train" and len(dataset.targets) != 1_281_167:
+        raise ValueError("Expected the complete ImageNet-1K training pool (1,281,167 images)")
+    if split == "val" and Counter(dataset.targets) != Counter({i: 50 for i in range(1000)}):
+        raise ValueError("ImageNet-1K requires all 50,000 validation images, 50 per synset")
 
 
 def _load_imagenet(split: str, transform, config: Dict) -> Dataset:
@@ -210,23 +221,25 @@ def _load_imagenet(split: str, transform, config: Dict) -> Dataset:
     First tries local path, then HuggingFace datasets.
     """
     data_cfg = config["data"]
-    local_dir = data_cfg.get("imagenet_dir")
+    local_dir = os.getenv("IMAGENET_ROOT") or data_cfg.get("imagenet_dir")
 
-    if local_dir and os.path.exists(local_dir):
+    if local_dir:
         from torchvision.datasets import ImageFolder
         split_dir = os.path.join(local_dir, "val" if split == "val" else "train")
-        return ImageFolder(split_dir, transform=transform)
+        dataset = ImageFolder(split_dir, transform=transform)
+        validate_imagenet_split(dataset, split)
+        return dataset
 
     # Try HuggingFace (requires authentication)
     try:
         from datasets import load_dataset as hf_load
         hf_split = "train" if split == "train" else "validation"
-        hf_dataset = hf_load("ILSVRC/imagenet-1k", split=hf_split, trust_remote_code=True)
+        hf_dataset = hf_load("ILSVRC/imagenet-1k", split=hf_split)
+        if hf_dataset.features["label"].num_classes != 1000 or (split == "val" and len(hf_dataset) != 50000):
+            raise ValueError("Unexpected ImageNet-1K class count or validation length")
         return HFImageDataset(hf_dataset, transform=transform, task="classification")
     except Exception as e:
-        logger.warning(f"Failed to load ImageNet from HuggingFace: {e}")
-        logger.info("Falling back to Imagenette")
-        return _load_imagenette(split, transform, config)
+        raise RuntimeError("ImageNet-1K unavailable. Set IMAGENET_ROOT to the extracted dataset.") from e
 
 
 def _load_cityscapes(split: str, transform, config: Dict) -> Dataset:
