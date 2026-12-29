@@ -222,92 +222,74 @@ def measure_latency(model, device, input_shape=(1, 3, 512, 512), warmup=10, iter
 # ──────────────────────────────────────────────────────────────────────────────
 
 def get_segformer_ffn_layers(model):
-    """Return (name, module) pairs for SegFormer FFN dense layers."""
-    layers = []
+    """
+    Return {ffn_name: name of its output projection (fc2)} for all encoder Mix-FFNs.
+
+    Mix-FFNs are recognised by structure (two linears around a depth-wise conv), because
+    the attribute names differ between transformers versions (dense1/dense2, fc1/fc2).
+    """
+    layers = {}
     for name, module in model.named_modules():
-        # SegFormer FFN: segformer.encoder.block.*.*.layer.*.dense
-        if isinstance(module, nn.Linear) and "dense" in name and "intermediate" not in name:
-            if any(f"block.{i}" in name for i in range(12)):
-                layers.append((name, module))
+        if not hasattr(module, "dwconv") or isinstance(module.dwconv, nn.Conv2d):
+            continue
+        for proj in ("fc2", "dense2"):
+            if isinstance(getattr(module, proj, None), nn.Linear):
+                layers[name] = f"{name}.{proj}"
+    if not layers:
+        raise RuntimeError("No SegFormer Mix-FFN layers found; this model layout is not supported")
     return layers
+
+
+def capture_inputs(model, module_names, calib_loader, device, max_batches=10, tokens_per_batch=2000):
+    """Collect a random subset of the input tokens of the named modules."""
+    captured = {n: [] for n in module_names}
+
+    def make_hook(n):
+        def hook(m, inp):
+            x = inp[0].detach().reshape(-1, inp[0].shape[-1])
+            captured[n].append(x[torch.randperm(x.shape[0], device=x.device)[:tokens_per_batch]].float().cpu())
+        return hook
+
+    hooks = [model.get_submodule(n).register_forward_pre_hook(make_hook(n)) for n in module_names]
+    model.eval()
+    try:
+        with torch.no_grad():
+            for i, (pv, _) in enumerate(calib_loader):
+                if i >= max_batches:
+                    break
+                model(pixel_values=pv.to(device))
+    finally:
+        for h in hooks:
+            h.remove()
+    return {n: torch.cat(v) for n, v in captured.items()}
 
 
 def score_layers(model, calib_loader, device, num_experts=4):
     """
-    Score SegFormer FFN blocks using calibration activations.
-    Returns list of (score, layer_name, module) sorted descending.
+    Score SegFormer FFN blocks using their calibration input activations.
+    Returns list of (score, ffn_name) sorted descending.
     """
     from sklearn.metrics import silhouette_score
     from sklearn.cluster import KMeans
 
-    activations = {}
-    hooks = []
-
-    # Capture pre-FFN activations from each transformer block's output
-    block_names = []
-    for name, module in model.named_modules():
-        # SegFormer: segformer.encoder.block.i.j = each attention+ffn block
-        parts = name.split(".")
-        if (len(parts) >= 4
-                and parts[0] == "segformer"
-                and parts[1] == "encoder"
-                and parts[2] == "block"
-                and parts[-1] == "layer_norm_1"):
-            block_names.append(name)
-
-    if not block_names:
-        logger.warning("Could not find SegFormer block norms; falling back to all LayerNorm")
-        for name, module in model.named_modules():
-            if isinstance(module, nn.LayerNorm) and "encoder" in name:
-                block_names.append(name)
-
-    for name in block_names:
-        def make_hook(n):
-            def hook(m, inp, out):
-                act = out.detach().cpu()
-                if act.dim() == 3:
-                    act = act.reshape(-1, act.shape[-1])
-                activations.setdefault(n, []).append(act)
-            return hook
-        mod = dict(model.named_modules())[name]
-        hooks.append(mod.register_forward_hook(make_hook(name)))
-
-    model.eval()
-    n_batches = 0
-    with torch.no_grad():
-        for pv, _ in calib_loader:
-            model(pixel_values=pv.to(device))
-            n_batches += 1
-            if n_batches >= 10:
-                break
-
-    for h in hooks:
-        h.remove()
-
+    activations = capture_inputs(model, list(get_segformer_ffn_layers(model)), calib_loader, device)
     scores = []
-    for name, acts in activations.items():
-        act = torch.cat(acts, dim=0).numpy()
-        if act.shape[0] < num_experts * 2:
-            continue
+    for name, tokens in activations.items():
+        act = tokens.numpy()
 
         # Sparsity
         sparsity = float((np.abs(act) < 0.01).mean())
 
         # Clusterability (silhouette, subsample for speed)
-        n_sub = min(2000, act.shape[0])
-        idx = np.random.choice(act.shape[0], n_sub, replace=False)
-        sub = act[idx]
+        sub = act[np.random.choice(act.shape[0], min(2000, act.shape[0]), replace=False)]
         try:
-            km = KMeans(n_clusters=num_experts, n_init=3, random_state=42)
-            labels_km = km.fit_predict(sub)
-            sil = float(silhouette_score(sub, labels_km))
-        except Exception:
+            sil = float(silhouette_score(sub, KMeans(n_clusters=num_experts, n_init=3, random_state=42).fit_predict(sub)))
+        except ValueError:
             sil = 0.0
 
         # Sensitivity: proxy = activation norm variance (high variance = sensitive)
         norms = np.linalg.norm(act, axis=1)
-        sensitivity = float(np.std(norms) / (np.mean(norms) + 1e-8))
-        sensitivity = min(1.0, sensitivity)
+        sensitivity = min(1.0, float(np.std(norms) / (np.mean(norms) + 1e-8)))
 
         composite = 0.4 * sparsity + 0.4 * sil - 0.2 * sensitivity
         scores.append((composite, name))
@@ -317,183 +299,70 @@ def score_layers(model, calib_loader, device, num_experts=4):
     return scores
 
 
-class ClearMoESegFFN(nn.Module):
+class ClearMoELinear(nn.Module):
     """
-    Shared-basis MoE replacement for a SegFormer FFN dense sub-layer.
+    Shared-basis MoE replacement for the FFN output projection (fc2).
 
-    output = W_shared @ z + W_e_res[e] @ z
-    where z is passed in directly (the FFN computes fc1 externally for SegFormer).
+    output = W_shared z + W_e z + b_e, with e chosen per token by a linear router on z.
+    Only fc2 is replaced, so SegFormer's depth-wise conv between fc1 and fc2 is untouched.
     """
 
-    def __init__(self, W_shared: torch.Tensor, W_res_list: list, bias: torch.Tensor):
-        """
-        Args:
-            W_shared: (out, in) shared SVD approximation of fc2 weight
-            W_res_list: list of E (out, in) per-cluster residual weights
-            bias: (out,) bias from original fc2
-        """
+    def __init__(self, shared: nn.Module, experts: nn.ModuleList, in_features: int, out_features: int):
         super().__init__()
-        self.W_shared = nn.Parameter(W_shared)
-        self.W_res = nn.ParameterList([nn.Parameter(w) for w in W_res_list])
-        self.bias = nn.Parameter(bias)
-        self.num_experts = len(W_res_list)
+        self.in_features, self.out_features = in_features, out_features
+        self.shared = shared
+        self.expert_fc2s = experts
+        self.router = nn.Linear(in_features, len(experts))
 
-        # Simple linear router
-        in_dim = W_shared.shape[1]
-        self.router = nn.Linear(in_dim, self.num_experts, bias=True)
-        nn.init.kaiming_uniform_(self.router.weight, a=0.01)
-        nn.init.zeros_(self.router.bias)
-
-    def forward(self, z: torch.Tensor) -> torch.Tensor:
-        shared = F.linear(z, self.W_shared, self.bias)
-
-        logits = self.router(z)
-        expert_idx = logits.argmax(dim=-1)
-
-        res = torch.zeros_like(shared)
-        for e in range(self.num_experts):
-            mask = (expert_idx == e)
-            if mask.any():
-                res[mask] = F.linear(z[mask], self.W_res[e])
-
-        return shared + res
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        z = x.reshape(-1, x.shape[-1])
+        out = self.shared(z)
+        expert_idx = self.router(z).argmax(dim=-1)
+        for e, expert in enumerate(self.expert_fc2s):
+            rows = (expert_idx == e).nonzero(as_tuple=True)[0]
+            if len(rows):
+                out.index_add_(0, rows, expert(z[rows]))
+        return out.reshape(*x.shape[:-1], -1)
 
 
 def extract_moe_for_segformer(model, calib_loader, device,
                                num_experts=4, num_layers=4, rank_frac=0.5):
     """
-    Extract CLEAR-MoE experts for the top-scored SegFormer FFN layers.
-    Targets the 'dense' layers in SegFormer's FFN (intermediate output projections).
+    Replace the FFN output projection of the top-scored SegFormer blocks with shared-basis experts.
+    Returns (model, names of the replaced projections).
     """
     from sklearn.cluster import KMeans
 
+    from clear_moe.extraction import fit_cluster_residuals, low_rank_linear
+
     scores = score_layers(model, calib_loader, device, num_experts=num_experts)
-    if not scores:
-        logger.warning("No scoreable layers found; returning model unchanged")
-        return model, []
+    projections = get_segformer_ffn_layers(model)
+    selected = [projections[name] for _, name in scores[:num_layers]]
+    logger.info(f"Selected {len(selected)} layers for MoE conversion: {selected}")
+    inputs = capture_inputs(model, selected, calib_loader, device)
 
-    top_layer_names = [name for _, name in scores[:num_layers]]
-    logger.info(f"Selected {len(top_layer_names)} layers for MoE conversion")
-    for s, n in scores[:num_layers]:
-        logger.info(f"  {n}: {s:.3f}")
+    for name in selected:
+        fc2 = model.get_submodule(name)
+        W = fc2.weight.data.float().cpu()  # (out, in)
+        bias = fc2.bias.data.float().cpu() if fc2.bias is not None else torch.zeros(W.shape[0])
+        z = inputs[name]
 
-    # Collect activations at selected blocks to do k-means
-    block_acts = {}
-    hooks = []
-
-    for layer_name in top_layer_names:
-        def make_hook(n):
-            def hook(m, inp, out):
-                act = out.detach().cpu()
-                if act.dim() == 3:
-                    act = act.reshape(-1, act.shape[-1])
-                block_acts.setdefault(n, []).append(act)
-            return hook
-        mod = dict(model.named_modules())[layer_name]
-        hooks.append(mod.register_forward_hook(make_hook(layer_name)))
-
-    model.eval()
-    n_batches = 0
-    with torch.no_grad():
-        for pv, _ in calib_loader:
-            model(pixel_values=pv.to(device))
-            n_batches += 1
-            if n_batches >= 10:
-                break
-
-    for h in hooks:
-        h.remove()
-
-    # For each selected block, find the corresponding FFN output projection (dense)
-    # SegFormer FFN structure: LayerNorm → dense → GELU → dense (output proj)
-    # The block norm "block.i.j.layer_norm_1" is followed by block.i.j.layer.1
-    # (the MixFFN). Within MixFFN: dense = linear output projection.
-
-    replaced = []
-    for layer_name in top_layer_names:
-        acts_list = block_acts.get(layer_name, [])
-        if not acts_list:
-            continue
-        acts = torch.cat(acts_list, dim=0).numpy()
-
-        # Find the FFN output projection associated with this block
-        # layer_name = "segformer.encoder.block.i.j.layer_norm_1"
-        # FFN output proj = "segformer.encoder.block.i.j.layer.1.dense"
-        block_prefix = layer_name.replace(".layer_norm_1", "")
-        ffn_dense_name = block_prefix + ".layer.1.dense"
-
-        # Try to get the module
-        target_mod = None
-        for n, m in model.named_modules():
-            if n == ffn_dense_name and isinstance(m, nn.Linear):
-                target_mod = (n, m)
-                break
-
-        if target_mod is None:
-            logger.warning(f"Could not find FFN dense for {layer_name}; skipping")
-            continue
-
-        fname, fmod = target_mod
-        W = fmod.weight.data.float().cpu()  # (out, in)
-        b = fmod.bias.data.float().cpu() if fmod.bias is not None else torch.zeros(W.shape[0])
-
-        # SVD decomposition
-        r = max(1, int(W.shape[1] * rank_frac))
         U, S, Vh = torch.linalg.svd(W, full_matrices=False)
-        r = min(r, S.shape[0])
-        W_shared = (U[:, :r] * S[:r]) @ Vh[:r, :]
+        r = max(1, int(min(W.shape) * rank_frac))
+        W_res = W - (U[:, :r] * S[:r]) @ Vh[:r]
+        labels = KMeans(n_clusters=num_experts, n_init=5, random_state=42).fit_predict(z.numpy())
+        fitted = fit_cluster_residuals(W_res, bias, z @ W_res.T, labels, num_experts, max(1, r // 2))
 
-        # k-means on calibration activations → cluster labels
-        n_sub = min(4000, acts.shape[0])
-        idx = np.random.choice(acts.shape[0], n_sub, replace=False)
-        sub = acts[idx]
-        km = KMeans(n_clusters=num_experts, n_init=5, random_state=42)
-        cluster_labels = km.fit_predict(sub)
+        moe = ClearMoELinear(
+            low_rank_linear(U[:, :r] * S[:r], Vh[:r]),
+            nn.ModuleList(low_rank_linear(*expert) for expert in fitted),
+            W.shape[1], W.shape[0],
+        )
+        _fit_router(moe.router, z, torch.as_tensor(labels, dtype=torch.long))
+        _set_nested_attr(model, name, moe.to(device))
+        logger.info(f"  Replaced {name} ({num_experts} experts, shared rank {r})")
 
-        # Per-cluster residuals
-        W_res_list = []
-        global_mean_norm = np.linalg.norm(sub, axis=1).mean() + 1e-8
-        for e in range(num_experts):
-            e_mask = (cluster_labels == e)
-            if e_mask.sum() == 0:
-                W_res_list.append(torch.zeros_like(W - W_shared))
-                continue
-            e_acts = sub[e_mask]
-            e_norm = np.linalg.norm(e_acts, axis=1).mean()
-            scale = float(e_norm / global_mean_norm)
-            W_res_list.append((W - W_shared) * scale)
-
-        moe_module = ClearMoESegFFN(W_shared, W_res_list, b)
-
-        # Fit router on calibration activations
-        logger.info(f"  Fitting router for {fname}...")
-        _fit_router(moe_module.router, torch.tensor(sub, dtype=torch.float32),
-                    torch.tensor(cluster_labels, dtype=torch.long))
-        moe_module = moe_module.to(device)
-
-        # Replace the dense layer with a wrapper
-        _set_nested_attr(model, fname, _DenseReplacer(moe_module, fmod.in_features))
-        replaced.append(fname)
-        logger.info(f"  Replaced {fname} with ClearMoESegFFN ({num_experts} experts)")
-
-    logger.info(f"MoE conversion complete: {len(replaced)} layers replaced")
-    return model, replaced
-
-
-class _DenseReplacer(nn.Module):
-    """Drops into SegFormer FFN as a replacement for the output dense layer."""
-
-    def __init__(self, moe_ffn: ClearMoESegFFN, in_features: int):
-        super().__init__()
-        self.moe = moe_ffn
-        self.in_features = in_features
-        self.out_features = moe_ffn.W_shared.shape[0]
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        shape = x.shape
-        z = x.reshape(-1, shape[-1])
-        out = self.moe(z)
-        return out.reshape(*shape[:-1], -1)
+    return model, selected
 
 
 def _fit_router(router: nn.Linear, acts: torch.Tensor, labels: torch.Tensor,

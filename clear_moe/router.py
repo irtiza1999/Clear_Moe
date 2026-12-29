@@ -183,6 +183,18 @@ class AdaptiveRouter(nn.Module):
         return top2_indices, top2_weights, logits
 
 
+class RandomRouter(nn.Module):
+    """Assigns every token to a uniformly random expert (ablation baseline)."""
+
+    def __init__(self, num_experts: int):
+        super().__init__()
+        self.num_experts = num_experts
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, None]:
+        idx = torch.randint(0, self.num_experts, (x.shape[0],), device=x.device)
+        return idx, torch.ones(x.shape[0], device=x.device), None
+
+
 def create_router(
     config: Dict,
     hidden_dim: int,

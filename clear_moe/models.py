@@ -194,30 +194,26 @@ def _get_segformer_ffn_layers(model: nn.Module) -> List[FFNLayerInfo]:
 
 
 def _get_hf_vit_ffn_layers(model: nn.Module) -> List[FFNLayerInfo]:
-    """Extract FFN layers from HuggingFace ViT/DeiT models."""
+    """
+    Extract FFN layers from HuggingFace ViT/DeiT models.
+
+    Needs a transformers version whose ViT blocks have one MLP module with fc1 and fc2. Older
+    versions split the FFN over two modules, which cannot be swapped for a single MoE module.
+    """
     ffn_layers = []
-    idx = 0
-
     for name, module in model.named_modules():
-        module_type = type(module).__name__
-        # HF ViT uses ViTIntermediate + ViTOutput pattern, or
-        # sometimes a single MLP block
-        if "intermediate" in name.lower() and isinstance(module, nn.Module):
-            # Check if it has a dense linear layer
-            if hasattr(module, "dense") and isinstance(module.dense, nn.Linear):
-                hidden_dim = module.dense.in_features
-                intermediate_dim = module.dense.out_features
-                parent_name = name.rsplit(".", 1)[0] if "." in name else ""
-                ffn_layers.append(FFNLayerInfo(
-                    name=name,
-                    module=module,
-                    layer_index=idx,
-                    parent_name=parent_name,
-                    hidden_dim=hidden_dim,
-                    intermediate_dim=intermediate_dim,
-                ))
-                idx += 1
-
+        fc1, fc2 = getattr(module, "fc1", None), getattr(module, "fc2", None)
+        if isinstance(fc1, nn.Linear) and isinstance(fc2, nn.Linear):
+            ffn_layers.append(FFNLayerInfo(
+                name=name,
+                module=module,
+                layer_index=len(ffn_layers),
+                parent_name=name.rsplit(".", 1)[0] if "." in name else "",
+                hidden_dim=fc1.in_features,
+                intermediate_dim=fc1.out_features,
+            ))
+    if not ffn_layers:
+        raise ValueError("No ViT MLP blocks with fc1/fc2 found; upgrade transformers or load the model from timm")
     return ffn_layers
 
 
@@ -298,9 +294,12 @@ def get_model_input_transform(config: Dict):
         from timm.data import resolve_data_config
         from timm.data.transforms_factory import create_transform
 
-        model_name = config["model"]["name"]
-        # Create a temporary model to get data config
-        data_config = resolve_data_config({}, model=model_name)
+        # resolve_data_config ignores a model *name* and silently returns ImageNet defaults,
+        # so look up the checkpoint's own mean/std/crop explicitly.
+        pretrained_cfg = timm.get_pretrained_cfg(config["model"]["name"])
+        if pretrained_cfg is None:
+            raise ValueError(f"No timm preprocessing config for {config['model']['name']}")
+        data_config = resolve_data_config({}, pretrained_cfg=pretrained_cfg.to_dict())
         transform = create_transform(**data_config, is_training=False)
         return transform
 

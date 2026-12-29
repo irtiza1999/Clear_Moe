@@ -9,8 +9,9 @@ parameter inflation.
 Algorithm:
 1. Cluster calibration activations into E groups via KMeans
 2. Compute shared basis via truncated SVD of the full weight matrix
-3. Compute per-expert residual weights: W_e = W_cluster_e - W_shared
-4. Build MoE FFN: output = shared_basis(x) + router_weight * expert_e(x)
+3. For each cluster, fit a rank-q residual expert to what the shared basis misses
+   on that cluster's own tokens (closed-form least squares, see fit_cluster_residuals)
+4. Build MoE FFN: output = shared_basis(z) + router_weight * expert_e(z)
 """
 
 import logging
@@ -62,6 +63,75 @@ class ExpertizedLayer:
     shared_rank: int = 0
     reconstruction_error: float = 0.0
 
+    # Factors (U, V) of each residual expert: expert_weights_2[e] = U @ V
+    expert_rank: int = 0
+    expert_factors_2: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None
+
+
+def fit_cluster_residuals(
+    W_residual: torch.Tensor,
+    bias: torch.Tensor,
+    residual_out: torch.Tensor,
+    labels: np.ndarray,
+    num_experts: int,
+    rank: int,
+) -> List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """
+    Fit one rank-`rank` residual expert per token cluster.
+
+    For cluster e this minimises, over rank-q matrices W_e and biases b_e,
+        sum_{i in C_e} || (W_residual z_i + bias) - (W_e z_i + b_e) ||^2
+    The solution is PCA of the residual outputs W_residual z_i: with U_e the top-q
+    principal directions and mu_e the cluster mean of those outputs,
+        W_e = U_e U_e^T W_residual,   b_e = bias + (I - U_e U_e^T) mu_e.
+    Experts of different clusters therefore span different output directions.
+
+    Args:
+        W_residual: (d_out, d_inter) fc2 weight minus the shared basis
+        bias: (d_out,) fc2 bias
+        residual_out: (N, d_out) W_residual applied to the calibration tokens
+        labels: (N,) cluster of each token
+        rank: rank q of each expert
+
+    Returns:
+        One (U_e, U_e^T W_residual, b_e) per expert
+    """
+    experts = []
+    for e in range(num_experts):
+        mask = torch.from_numpy(np.asarray(labels) == e)
+        if not mask.any():
+            logger.warning(f"  Expert {e} has no assigned tokens; fitting it on all tokens")
+            mask = torch.ones_like(mask)
+        out = residual_out[mask].double()
+        mean = out.mean(0)
+        centred = out - mean
+        _, vecs = torch.linalg.eigh(centred.T @ centred)
+        U = vecs[:, -rank:].flip(-1)
+        b = bias.double() + mean - U @ (U.T @ mean)
+        experts.append((U.float(), (U.T @ W_residual.double()).float(), b.float()))
+    return experts
+
+
+def low_rank_linear(U: torch.Tensor, V: torch.Tensor, bias: Optional[torch.Tensor] = None) -> nn.Module:
+    """
+    Module computing (U @ V) z + bias, factorised whenever that needs fewer multiplications.
+    """
+    d_out, rank = U.shape
+    d_in = V.shape[1]
+    has_bias = bias is not None
+    if rank * (d_in + d_out) >= d_in * d_out:
+        layer = nn.Linear(d_in, d_out, bias=has_bias)
+        layer.weight.data.copy_(U @ V)
+        last = layer
+    else:
+        first, last = nn.Linear(d_in, rank, bias=False), nn.Linear(rank, d_out, bias=has_bias)
+        first.weight.data.copy_(V)
+        last.weight.data.copy_(U)
+        layer = nn.Sequential(first, last)
+    if has_bias:
+        last.bias.data.copy_(bias)
+    return layer
+
 
 def extract_experts(
     model: nn.Module,
@@ -70,6 +140,9 @@ def extract_experts(
     num_experts: int = 4,
     shared_basis_rank: Optional[int] = None,
     device: torch.device = torch.device("cpu"),
+    expert_rank: Optional[int] = None,
+    random_grouping: bool = False,
+    seed: int = 42,
 ) -> ExpertizedLayer:
     """
     Extract shared-basis + residual experts from a single FFN layer.
@@ -87,6 +160,9 @@ def extract_experts(
         num_experts: Number of experts to extract
         shared_basis_rank: Rank for shared basis SVD (None = auto: 50% of min dim)
         device: Torch device for computation
+        expert_rank: Rank of each residual expert (None = half the shared rank)
+        random_grouping: Group tokens at random instead of by k-means (ablation D4)
+        seed: Random seed of the k-means clustering
 
     Returns:
         ExpertizedLayer with all decomposition results
@@ -117,13 +193,15 @@ def extract_experts(
         n_clusters=num_experts,
         batch_size=min(1024, act_cluster.shape[0]),
         n_init=5,
-        random_state=42,
+        random_state=seed,
     )
     cluster_labels = kmeans.fit_predict(act_cluster)
     cluster_centers = kmeans.cluster_centers_
 
     # Get labels for all activations
     all_labels = kmeans.predict(act_np)
+    if random_grouping:
+        all_labels = np.random.permutation(np.arange(len(act_np)) % num_experts)
 
     # Log cluster distribution
     for e in range(num_experts):
@@ -158,65 +236,30 @@ def extract_experts(
         f"(retained weight energy: {retained_energy:.4f})"
     )
 
-    # 4. Compute per-expert fc2 residual weights.
+    # 4. Fit the per-cluster residual experts on the tokens of each cluster.
     #
-    # fc1 is shared: all tokens use the same fc1 (stored as shared_weight_1).
-    # Per-expert fc2 residuals capture cluster-specific adaptation of fc2.
-    #
-    # For each expert cluster e, the residual is:
-    #   W_e^res = (fc2 - W_shared) weighted by the cluster centroid activation.
-    # This matches Alg. 3 in the paper:
-    #   W_e^res = |C_e|^{-1} sum_{i in C_e} (W - W_shared) * h_i / ||h_i||
-    #
-    # Note: fc1 is NOT replicated per expert to avoid O(E) weight storage.
-    # expert_weights_1 stores zero tensors as sentinels; the shared fc1 path
-    # is handled separately by the MoE FFN forward.
-    expert_weights_1 = []
-    expert_biases_1 = []
-    expert_weights_2 = []
-    expert_biases_2 = []
-
+    # fc1 is shared by all experts (stored as shared_weight_1), so expert_weights_1
+    # only holds zero sentinels.
+    if expert_rank is None:
+        expert_rank = max(1, shared_basis_rank // 2)
+    expert_rank = min(expert_rank, fc2_weight.shape[0])
     W_residual_fc2 = fc2_weight.float() - W_shared  # (hidden, intermediate)
-    global_norm = activations.float().norm(dim=-1).mean()
+    bias_2 = fc2_bias.float() if fc2_bias is not None else torch.zeros(fc2_weight.shape[0])
+    bias_1 = fc1_bias.float() if fc1_bias is not None else torch.zeros(intermediate_dim)
+    act_fn = _detect_activation(ffn_module)
+    w1_dev, b1_dev, res_dev = fc1_weight.float().to(device), bias_1.to(device), W_residual_fc2.to(device)
+    with torch.no_grad():
+        residual_out = torch.cat([
+            (act_fn(nn.functional.linear(chunk.float().to(device), w1_dev, b1_dev)) @ res_dev.T).cpu()
+            for chunk in activations.split(8192)
+        ])
+    fitted = fit_cluster_residuals(W_residual_fc2, bias_2, residual_out, all_labels, num_experts, expert_rank)
 
-    for e in range(num_experts):
-        mask = (all_labels == e)
-        expert_acts = activations[mask].float()  # (N_e, hidden)
-
-        if expert_acts.shape[0] == 0:
-            logger.warning(f"  Expert {e} has no assigned tokens!")
-            expert_weights_1.append(torch.zeros_like(fc1_weight))
-            expert_biases_1.append(
-                torch.zeros_like(fc1_bias) if fc1_bias is not None
-                else torch.zeros(intermediate_dim)
-            )
-            expert_weights_2.append(torch.zeros_like(fc2_weight))
-            expert_biases_2.append(
-                torch.zeros_like(fc2_bias) if fc2_bias is not None
-                else torch.zeros(fc2_weight.shape[0])
-            )
-            continue
-
-        # Compute mean normalised activation vector for this cluster.
-        norms = expert_acts.norm(dim=-1, keepdim=True).clamp(min=1e-8)
-        centroid = (expert_acts / norms).mean(dim=0)  # (hidden,)
-
-        # Cluster-specific fc2 residual: project W_residual onto cluster centroid direction.
-        # W_e^res = W_residual * dot(centroid, centroid) scaled by cluster coverage.
-        cluster_norm = expert_acts.norm(dim=-1).mean()
-        scale = (cluster_norm / (global_norm + 1e-8)).item()
-        expert_weights_2.append((W_residual_fc2 * scale).to(fc2_weight.dtype))
-
-        # fc1 sentinels: zero weights signal "use shared fc1" to the MoE FFN module.
-        expert_weights_1.append(torch.zeros_like(fc1_weight))
-        expert_biases_1.append(
-            fc1_bias.clone() if fc1_bias is not None
-            else torch.zeros(intermediate_dim)
-        )
-        if fc2_bias is not None:
-            expert_biases_2.append(fc2_bias.clone())
-        else:
-            expert_biases_2.append(torch.zeros(fc2_weight.shape[0]))
+    expert_factors_2 = [(U_e, V_e) for U_e, V_e, _ in fitted]
+    expert_weights_2 = [(U_e @ V_e).to(fc2_weight.dtype) for U_e, V_e in expert_factors_2]
+    expert_biases_2 = [b_e.to(fc2_weight.dtype) for _, _, b_e in fitted]
+    expert_weights_1 = [torch.zeros_like(fc1_weight) for _ in range(num_experts)]
+    expert_biases_1 = [bias_1.clone() for _ in range(num_experts)]
 
     result = ExpertizedLayer(
         layer_name=layer_name,
@@ -236,6 +279,8 @@ def extract_experts(
         intermediate_dim=intermediate_dim,
         shared_rank=shared_basis_rank,
         reconstruction_error=recon_error.item(),
+        expert_rank=expert_rank,
+        expert_factors_2=expert_factors_2,
     )
 
     return result
@@ -248,6 +293,9 @@ def extract_all_experts(
     num_experts: int = 4,
     shared_basis_rank: Optional[int] = None,
     device: torch.device = torch.device("cpu"),
+    expert_rank: Optional[int] = None,
+    random_grouping: bool = False,
+    seed: int = 42,
 ) -> Dict[str, ExpertizedLayer]:
     """
     Extract experts for all selected layers.
@@ -259,6 +307,9 @@ def extract_all_experts(
         num_experts: Number of experts per layer
         shared_basis_rank: SVD rank (None for auto)
         device: Torch device
+        expert_rank: Rank of each residual expert (None = half the shared rank)
+        random_grouping: Group tokens at random instead of by k-means (ablation D4)
+        seed: Random seed of the k-means clustering
 
     Returns:
         Dict mapping layer name to ExpertizedLayer
@@ -282,6 +333,9 @@ def extract_all_experts(
             num_experts=num_experts,
             shared_basis_rank=shared_basis_rank,
             device=device,
+            expert_rank=expert_rank,
+            random_grouping=random_grouping,
+            seed=seed,
         )
         results[name] = expertized
 
@@ -295,61 +349,20 @@ def build_moe_ffn(
     activation_fn: Optional[nn.Module] = None,
 ) -> nn.Module:
     """
-    Build a MoE FFN module from an ExpertizedLayer.
+    Build a MoE FFN from an ExpertizedLayer with an untrained placeholder router.
 
-    Creates a module that:
-    1. Computes shared basis output
-    2. Routes input to selected expert(s)
-    3. Computes expert residual
-    4. Combines: output = shared + expert_residual
-
-    This is used for the initial construction; the router is added separately.
+    Use build_moe_modules_from_expertized with fitted routers for inference.
 
     Args:
         expertized: ExpertizedLayer from extract_experts
         original_ffn: The original FFN module (for activation function)
         activation_fn: Override activation function (default: detect from original)
-
-    Returns:
-        nn.Module implementing the MoE FFN
     """
-    from clear_moe.moe_builder import build_moe_modules_from_expertized, ClearMoEFFN
+    from clear_moe.moe_builder import assemble_moe_ffn
+    from clear_moe.router import LinearRouter
 
-    if activation_fn is None:
-        activation_fn = _detect_activation(original_ffn)
-
-    dtype = expertized.shared_basis_U.dtype
-    W_shared = (
-        expertized.shared_basis_U
-        @ torch.diag(expertized.shared_basis_S)
-        @ expertized.shared_basis_V
-    )
-    d_out = W_shared.shape[0]
-
-    shared_fc1 = nn.Linear(expertized.hidden_dim, expertized.intermediate_dim, bias=True)
-    if expertized.shared_weight_1 is not None:
-        shared_fc1.weight.data.copy_(expertized.shared_weight_1.to(dtype))
-    if expertized.shared_bias_1 is not None:
-        shared_fc1.bias.data.copy_(expertized.shared_bias_1.to(dtype))
-
-    shared_fc2 = nn.Linear(expertized.intermediate_dim, d_out, bias=True)
-    shared_fc2.weight.data.copy_(W_shared)
-    nn.init.zeros_(shared_fc2.bias)
-
-    expert_fc2s = nn.ModuleList()
-    for e in range(expertized.num_experts):
-        fc2 = nn.Linear(expertized.intermediate_dim, d_out, bias=True)
-        fc2.weight.data.copy_(expertized.expert_weights_2[e].to(dtype))
-        if expertized.expert_biases_2 and e < len(expertized.expert_biases_2):
-            fc2.bias.data.copy_(expertized.expert_biases_2[e].to(dtype))
-        expert_fc2s.append(fc2)
-
-    # Router must be supplied separately via fit_all_routers; return a placeholder.
-    # Call build_moe_modules_from_expertized with a fitted router to get the full module.
-    from clear_moe.router import LinearRouter as _LR
-    placeholder_router = _LR(expertized.hidden_dim, expertized.num_experts)
-
-    return ClearMoEFFN(shared_fc1, shared_fc2, expert_fc2s, placeholder_router, activation_fn)
+    router = LinearRouter(expertized.hidden_dim, expertized.num_experts)
+    return assemble_moe_ffn(expertized, router, activation_fn or _detect_activation(original_ffn))
 
 
 def save_expertized_layers(
@@ -384,6 +397,8 @@ def save_expertized_layers(
             "intermediate_dim": exp.intermediate_dim,
             "shared_rank": exp.shared_rank,
             "reconstruction_error": exp.reconstruction_error,
+            "expert_rank": exp.expert_rank,
+            "expert_factors_2": exp.expert_factors_2,
         }
         torch.save(state, layer_path)
         logger.info(f"Saved expertized layer to {layer_path}")
@@ -416,6 +431,8 @@ def load_expertized_layers(load_dir: str) -> Dict[str, ExpertizedLayer]:
             intermediate_dim=state["intermediate_dim"],
             shared_rank=state["shared_rank"],
             reconstruction_error=state["reconstruction_error"],
+            expert_rank=state.get("expert_rank", 0),
+            expert_factors_2=state.get("expert_factors_2"),
         )
         results[state["layer_name"]] = exp
 
@@ -444,9 +461,14 @@ def _get_ffn_weights(
 
     Supports multiple FFN styles:
     - timm ViT: module.fc1.weight, module.fc2.weight
-    - HF ViT: module.dense.weight (intermediate), output.dense.weight
-    - SegFormer MLP: varies by SegFormer version
+    - modules with exactly two linear layers, first fc1 and then fc2
     """
+    if hasattr(ffn_module, "dwconv"):
+        raise ValueError(
+            "SegFormer Mix-FFNs have a depth-wise conv between fc1 and fc2, which a whole-FFN "
+            "replacement would drop; use experiments/run_segmentation.py"
+        )
+
     # Try timm-style
     if hasattr(ffn_module, "fc1") and hasattr(ffn_module, "fc2"):
         fc1_w = ffn_module.fc1.weight.data.cpu()
@@ -455,26 +477,9 @@ def _get_ffn_weights(
         fc2_b = ffn_module.fc2.bias.data.cpu() if ffn_module.fc2.bias is not None else None
         return fc1_w, fc1_b, fc2_w, fc2_b
 
-    # Try HF-style (dense)
-    if hasattr(ffn_module, "dense"):
-        fc1_w = ffn_module.dense.weight.data.cpu()
-        fc1_b = ffn_module.dense.bias.data.cpu() if ffn_module.dense.bias is not None else None
-        # For HF intermediate layers, fc2 is in the output module (handled separately)
-        return fc1_w, fc1_b, fc1_w, fc1_b  # Placeholder for fc2
-
-    # Try SegFormer MixFFN-style modules with dense1/dense2
-    dense1 = getattr(ffn_module, "dense1", None)
-    dense2 = getattr(ffn_module, "dense2", None)
-    if isinstance(dense1, nn.Linear) and isinstance(dense2, nn.Linear):
-        fc1_w = dense1.weight.data.cpu()
-        fc1_b = dense1.bias.data.cpu() if dense1.bias is not None else None
-        fc2_w = dense2.weight.data.cpu()
-        fc2_b = dense2.bias.data.cpu() if dense2.bias is not None else None
-        return fc1_w, fc1_b, fc2_w, fc2_b
-
     # Try finding any Linear children
     linears = [(n, m) for n, m in ffn_module.named_modules() if isinstance(m, nn.Linear)]
-    if len(linears) >= 2:
+    if len(linears) == 2:
         fc1 = linears[0][1]
         fc2 = linears[-1][1]
         return (

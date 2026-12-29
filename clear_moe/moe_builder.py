@@ -6,8 +6,8 @@ ClearMoEFFN: drop-in replacement for a ViT FFN block.
 Architecture:
     z          = activation(shared_fc1(x))
     shared_out = shared_fc2(z)           # low-rank SVD approx of original fc2
-    expert_idx = argmax(router(x))
-    residual   = expert_fc2s[idx](z)     # per-expert fc2 residual
+    idx, w     = router(x)               # one expert, or several with weights
+    residual   = sum_k w_k * expert_fc2s[idx_k](z)
     output     = shared_out + residual
 
 build_moe_modules_from_expertized: factory that creates a ClearMoEFFN for
@@ -20,7 +20,7 @@ from typing import Dict, Optional
 import torch
 import torch.nn as nn
 
-from clear_moe.extraction import ExpertizedLayer
+from clear_moe.extraction import ExpertizedLayer, low_rank_linear
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ class ClearMoEFFN(nn.Module):
     def __init__(
         self,
         shared_fc1: nn.Linear,
-        shared_fc2: nn.Linear,
+        shared_fc2: nn.Module,
         expert_fc2s: nn.ModuleList,
         router: nn.Module,
         activation_fn: Optional[nn.Module] = None,
@@ -62,25 +62,51 @@ class ClearMoEFFN(nn.Module):
 
         # Shared path — identical for every token.
         z = self.activation(self.shared_fc1(x_flat))  # (N, D_inter)
-        shared_out = self.shared_fc2(z)               # (N, D_hidden)
+        out = self.shared_fc2(z)                      # (N, D_hidden)
 
         # Route tokens (no grad; tolerates 3- or 4-value router returns).
         with torch.no_grad():
             router_out = self.router(x_flat)
-            idx, weights = router_out[0], router_out[1]
-            if idx.dim() > 1:
-                idx = idx[:, 0]        # top-1
-                weights = weights[:, 0]
-        idx = idx.long()
+            idx, weights = router_out[0].long(), router_out[1]
 
-        # Per-expert residual fc2.
-        residual = torch.zeros_like(shared_out)
-        for e in range(self.num_experts):
-            mask = idx == e
-            if mask.any():
-                residual[mask] = self.expert_fc2s[e](z[mask])
+        if idx.dim() > 1 and idx.shape[1] > 1:
+            # Several experts per token: one (token, expert, weight) entry per active pair.
+            # Routers mark unused experts with weight 0 (e.g. AdaptiveRouter on confident tokens).
+            tokens, slot = (weights > 0).nonzero(as_tuple=True)
+            experts, scale = idx[tokens, slot], weights[tokens, slot].unsqueeze(-1).to(z.dtype)
+        else:
+            tokens, experts, scale = None, idx.reshape(-1), None
 
-        return (shared_out + residual).reshape(shape)
+        # Grouped dispatch: sort by expert, then one matmul per contiguous block.
+        order = torch.argsort(experts, stable=True)
+        counts = torch.bincount(experts, minlength=self.num_experts).tolist()
+        for e, group in enumerate(order.split(counts)):
+            if counts[e] == 0:
+                continue
+            rows = group if tokens is None else tokens[group]
+            residual = self.expert_fc2s[e](z[rows])
+            out.index_add_(0, rows, residual if scale is None else residual * scale[group])
+
+        return out.reshape(shape)
+
+
+def assemble_moe_ffn(exp: ExpertizedLayer, router: nn.Module, activation_fn: nn.Module) -> ClearMoEFFN:
+    """Assemble a ClearMoEFFN from extracted weights and a router."""
+    dtype = exp.shared_basis_U.dtype
+    shared_fc1 = nn.Linear(exp.hidden_dim, exp.intermediate_dim, bias=True)
+    shared_fc1.weight.data.copy_(exp.shared_weight_1.to(dtype))
+    if exp.shared_bias_1 is not None:
+        shared_fc1.bias.data.copy_(exp.shared_bias_1.to(dtype))
+    else:
+        nn.init.zeros_(shared_fc1.bias)
+
+    # The fc2 bias lives in the experts, so the shared path has none.
+    shared_fc2 = low_rank_linear(exp.shared_basis_U * exp.shared_basis_S, exp.shared_basis_V)
+    expert_fc2s = nn.ModuleList(
+        low_rank_linear(U.to(dtype), V.to(dtype), b.to(dtype))
+        for (U, V), b in zip(exp.expert_factors_2, exp.expert_biases_2)
+    )
+    return ClearMoEFFN(shared_fc1, shared_fc2, expert_fc2s, router, activation_fn)
 
 
 def build_moe_modules_from_expertized(
@@ -110,39 +136,6 @@ def build_moe_modules_from_expertized(
             logger.warning(f"No router for {name} — skipping")
             continue
 
-        dtype = exp.shared_basis_U.dtype
-
-        # ── Shared fc1 ──────────────────────────────────────────────────
-        shared_fc1 = nn.Linear(exp.hidden_dim, exp.intermediate_dim, bias=True)
-        if exp.shared_weight_1 is not None:
-            shared_fc1.weight.data.copy_(exp.shared_weight_1.to(dtype))
-        if exp.shared_bias_1 is not None:
-            shared_fc1.bias.data.copy_(exp.shared_bias_1.to(dtype))
-        else:
-            nn.init.zeros_(shared_fc1.bias)
-
-        # ── Shared fc2 (SVD low-rank approx) ────────────────────────────
-        W_shared = (
-            exp.shared_basis_U
-            @ torch.diag(exp.shared_basis_S)
-            @ exp.shared_basis_V
-        )  # (d_out, d_inter)
-        d_out = W_shared.shape[0]
-        shared_fc2 = nn.Linear(exp.intermediate_dim, d_out, bias=True)
-        shared_fc2.weight.data.copy_(W_shared)
-        nn.init.zeros_(shared_fc2.bias)
-
-        # ── Per-expert fc2 residuals ─────────────────────────────────────
-        expert_fc2s = nn.ModuleList()
-        for e in range(exp.num_experts):
-            fc2 = nn.Linear(exp.intermediate_dim, d_out, bias=True)
-            fc2.weight.data.copy_(exp.expert_weights_2[e].to(dtype))
-            if exp.expert_biases_2 and e < len(exp.expert_biases_2):
-                fc2.bias.data.copy_(exp.expert_biases_2[e].to(dtype))
-            else:
-                nn.init.zeros_(fc2.bias)
-            expert_fc2s.append(fc2)
-
         # ── Activation function ──────────────────────────────────────────
         try:
             original_ffn = _get_module(base_model, name)
@@ -150,17 +143,11 @@ def build_moe_modules_from_expertized(
         except Exception:
             act_fn = nn.GELU()
 
-        moe_ffn = ClearMoEFFN(
-            shared_fc1=shared_fc1,
-            shared_fc2=shared_fc2,
-            expert_fc2s=expert_fc2s,
-            router=routers[name],
-            activation_fn=act_fn,
-        )
+        moe_ffn = assemble_moe_ffn(exp, routers[name], act_fn)
         modules[name] = moe_ffn
         logger.info(
             f"Built ClearMoEFFN for {name}: "
-            f"E={exp.num_experts}, rank={exp.shared_rank}, d_out={d_out}"
+            f"E={exp.num_experts}, shared rank={exp.shared_rank}, expert rank={exp.expert_rank}"
         )
 
     return modules

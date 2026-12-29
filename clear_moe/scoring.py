@@ -31,7 +31,7 @@ class LayerScore:
     name: str
     layer_index: int
     sparsity: float             # [0, 1] — higher = more sparse
-    multimodality: float        # [0, 1] — higher = more clusterable
+    multimodality: float        # [-1, 1] silhouette; ~0 = no cluster structure
     sensitivity: float          # [0, 1] — higher = more sensitive (removal hurts more)
     composite: float = 0.0      # Weighted combination
     selected: bool = False      # Whether this layer is selected for expertization
@@ -190,7 +190,7 @@ def compute_multimodality(
         max_samples: Maximum samples for clustering (subsampled if needed)
 
     Returns:
-        Multimodality score in [0, 1]
+        Mean silhouette coefficient in [-1, 1]; values near 0 mean no cluster structure
     """
     act_np = activations.float().numpy()
 
@@ -216,25 +216,21 @@ def compute_multimodality(
         )
         labels = kmeans.fit_predict(act_np)
 
-        # Silhouette score: [-1, 1], remap to [0, 1]
         if len(np.unique(labels)) < 2:
             return 0.0
 
         # Use a subsample for silhouette computation (expensive)
         sil_samples = min(2000, act_np.shape[0])
         sil_indices = np.random.choice(act_np.shape[0], sil_samples, replace=False)
-        sil = silhouette_score(
+        multimodality = silhouette_score(
             act_np[sil_indices],
             labels[sil_indices],
             sample_size=None,
         )
 
-        # Remap from [-1, 1] to [0, 1]
-        multimodality = (sil + 1.0) / 2.0
-
     except Exception as e:
         logger.warning(f"Clustering failed: {e}")
-        multimodality = 0.5  # Neutral default
+        multimodality = 0.0  # No evidence of cluster structure
 
     return float(multimodality)
 

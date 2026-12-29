@@ -422,41 +422,28 @@ def measure_energy(
 
 def count_active_params(model: nn.Module) -> Dict[str, int]:
     """
-    Count total and active parameters in the model.
+    Count total and per-token active parameters in the model.
 
-    For MoE models, 'active' counts only the shared basis + one expert
-    (since only one expert is active per token in top-1 routing).
+    In an MoE layer a token uses everything except the experts it is not routed to:
+    shared weights, the router and one expert (average expert size, top-1 routing).
     """
-    total_params = sum(p.numel() for p in model.parameters())
+    def size(m):
+        return sum(p.numel() for p in m.parameters())
 
-    # Try to identify MoE layers and compute active params
-    active_params = total_params  # Default: all params are active (dense model)
+    total_params = size(model)
     moe_total = 0
     moe_active = 0
 
-    for name, module in model.named_modules():
-        module_type = type(module).__name__
-        if "GroupedExpertMLP" in module_type or "MoE" in module_type:
-            mod_params = sum(p.numel() for p in module.parameters())
-            moe_total += mod_params
+    for module in model.modules():
+        experts = [getattr(module, n) for n in ("expert_fc1s", "expert_fc2s") if hasattr(module, n)]
+        if not experts:
+            continue
+        expert_params = sum(size(m) for m in experts)
+        mod_params = size(module)
+        moe_total += mod_params
+        moe_active += mod_params - expert_params + round(expert_params / len(experts[-1]))
 
-            # Active = shared basis + one expert
-            if hasattr(module, "shared_fc1"):
-                shared = sum(p.numel() for p in module.shared_fc1.parameters())
-                if hasattr(module, "shared_fc2"):
-                    shared += sum(p.numel() for p in module.shared_fc2.parameters())
-                if hasattr(module, "expert_fc1s") and len(module.expert_fc1s) > 0:
-                    one_expert = sum(p.numel() for p in module.expert_fc1s[0].parameters())
-                    if hasattr(module, "expert_fc2s") and len(module.expert_fc2s) > 0:
-                        one_expert += sum(p.numel() for p in module.expert_fc2s[0].parameters())
-                    moe_active += shared + one_expert
-                else:
-                    moe_active += shared
-            else:
-                moe_active += mod_params
-
-    if moe_total > 0:
-        active_params = total_params - moe_total + moe_active
+    active_params = total_params - moe_total + moe_active
 
     results = {
         "total_params": total_params,

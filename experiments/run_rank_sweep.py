@@ -23,7 +23,8 @@ import yaml
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from clear_moe.calibration import collect_activations, get_calibration_dataloader, get_eval_dataloader
-from clear_moe.extraction import extract_all_experts
+from clear_moe.baselines import extract_svd_only
+from clear_moe.extraction import _detect_activation, _get_ffn_weights, _get_module, extract_all_experts
 from clear_moe.metrics import count_active_params, evaluate_classification, measure_latency, compute_memory_usage
 from clear_moe.models import get_ffn_layers, get_model_input_transform, load_model, replace_ffn_with_moe
 from clear_moe.moe_builder import build_moe_modules_from_expertized
@@ -112,6 +113,17 @@ def main():
         replace_ffn_with_moe(moe_model, selected_names, moe_modules)
         moe_model = moe_model.to(device)
 
+        # The basis on its own (no residual experts): shows what the experts add back
+        basis_model = copy.deepcopy(base_model)
+        basis_only = {}
+        for name in selected_names:
+            ffn = _get_module(base_model, name)
+            fc1_w, fc1_b, fc2_w, fc2_b = _get_ffn_weights(ffn)
+            basis_only[name] = extract_svd_only(fc1_w, fc1_b, fc2_w, rank, _detect_activation(ffn), fc2_b)
+        replace_ffn_with_moe(basis_model, selected_names, basis_only)
+        basis_top1 = evaluate_classification(basis_model.to(device), eval_loader, device)["top1"]
+        del basis_model
+
         # Weight reconstruction error: average over selected layers
         recon_errors = []
         for name in selected_names:
@@ -129,6 +141,7 @@ def main():
         result = {
             "rank": rank,
             "top1": cls["top1"],
+            "top1_basis_only": basis_top1,
             "top5": cls["top5"],
             "p50_ms": lat["latency_p50_ms"],
             "p95_ms": lat["latency_p95_ms"],
@@ -153,6 +166,7 @@ def main():
         }
         exp_results = {
             "top1": cls["top1"],
+            "top1_basis_only": basis_top1,
             "top5": cls["top5"],
             "p50_ms": lat["latency_p50_ms"],
             "p95_ms": lat["latency_p95_ms"],
@@ -168,11 +182,11 @@ def main():
     print("\n" + "=" * 70)
     print("Rank Sweep Summary")
     print("=" * 70)
-    print(f"{'Rank':>6} {'Top-1':>8} {'p50 ms':>8} {'Active Params':>15} {'ReconErr':>10}")
+    print(f"{'Rank':>6} {'Top-1':>8} {'BasisOnly':>10} {'p50 ms':>8} {'Active Params':>15} {'ReconErr':>10}")
     print("-" * 70)
     for r in all_results:
         print(
-            f"{r['rank']:>6} {r['top1']:>7.2f}% {r['p50_ms']:>8.2f} "
+            f"{r['rank']:>6} {r['top1']:>7.2f}% {r['top1_basis_only']:>9.2f}% {r['p50_ms']:>8.2f} "
             f"{r['active_params']:>15,} {r['recon_error_mean']:>10.4f}"
         )
     print("=" * 70)

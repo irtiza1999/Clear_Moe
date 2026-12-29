@@ -1,17 +1,17 @@
 """
 CLEAR-MoE Baselines — Simple extraction methods for ablation study.
 
-Implements D0–D8 configurations from the decomposition ablation (Experiment 1):
+Configurations of the decomposition ablation (experiments/run_ablation.py):
 
   D0: Original dense model (no extraction)
   D1: Shared low-rank basis only; no residual experts (SVD-only)
-  D2: Residual experts only; no shared basis (disjoint cluster experts)
-  D3: Shared basis + one global residual; no routing
-  D4: Shared basis + randomly grouped experts
-  D5: Shared basis + k-means experts + random routing
-  D6: Shared basis + k-means experts + learned router  [= standard CLEAR-MoE]
-  D7: Disjoint experts without the shared basis (MoEfication-style)
-  D8: Proposed full CLEAR-MoE++ (shared basis + k-means + learned router + scoring)
+  D2: Disjoint experts, random neuron groups, random routing
+  D3: Shared basis + full residual; no routing (exact reconstruction of dense)
+  D4: Shared basis + residual experts fitted on random token groups, random routing
+  D5: Shared basis + k-means residual experts, random routing
+  D6: Shared basis + k-means residual experts, learned router; last-half layers
+  D7: Disjoint experts, k-means neuron groups, learned router (MoEfication-style)
+  D8: As D6, with layers chosen by the composite score
 """
 
 import logging
@@ -21,7 +21,10 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
+from scipy.optimize import linear_sum_assignment
 from sklearn.cluster import MiniBatchKMeans
+
+from clear_moe.extraction import low_rank_linear
 
 logger = logging.getLogger(__name__)
 
@@ -45,21 +48,19 @@ class SVDOnlyFFN(nn.Module):
         shared_S: torch.Tensor,
         shared_V: torch.Tensor,
         activation_fn: nn.Module,
+        fc2_bias: Optional[torch.Tensor] = None,
     ):
         super().__init__()
         hidden_dim = shared_weight_1.shape[1]
         intermediate_dim = shared_weight_1.shape[0]
-        rank = shared_U.shape[1]
 
         self.fc1 = nn.Linear(hidden_dim, intermediate_dim, bias=shared_bias_1 is not None)
         self.fc1.weight = nn.Parameter(shared_weight_1)
         if shared_bias_1 is not None:
             self.fc1.bias = nn.Parameter(shared_bias_1)
 
-        # fc2 approximated as U @ diag(S) @ V
-        W_approx = shared_U @ torch.diag(shared_S) @ shared_V
-        self.fc2 = nn.Linear(intermediate_dim, hidden_dim, bias=False)
-        self.fc2.weight = nn.Parameter(W_approx)
+        # fc2 approximated as U @ diag(S) @ V, plus the original bias
+        self.fc2 = low_rank_linear(shared_U * shared_S, shared_V, fc2_bias)
 
         self.act = activation_fn
 
@@ -119,18 +120,16 @@ class DisjointExpertFFN(nn.Module):
         flat = x.reshape(-1, shape[-1])
 
         if self.router is None:
-            # Default to expert 0 (no routing)
-            out = self.expert_fc2s[0](self.act(self.expert_fc1s[0](flat)))
-        else:
-            indices, weights, _ = self.router(flat)
-            if indices.dim() > 1:
-                indices = indices[:, 0]
-            out = torch.zeros(flat.shape[0], self.expert_fc2s[0].out_features,
-                              device=flat.device, dtype=flat.dtype)
-            for e in range(self.num_experts):
-                mask = (indices == e)
-                if mask.any():
-                    out[mask] = self.expert_fc2s[e](self.act(self.expert_fc1s[e](flat[mask])))
+            raise RuntimeError("DisjointExpertFFN needs a router: set module.router before inference")
+        indices = self.router(flat)[0]
+        if indices.dim() > 1:
+            indices = indices[:, 0]
+        out = torch.zeros(flat.shape[0], self.expert_fc2s[0].out_features,
+                          device=flat.device, dtype=flat.dtype)
+        for e in range(self.num_experts):
+            mask = (indices == e)
+            if mask.any():
+                out[mask] = self.expert_fc2s[e](self.act(self.expert_fc1s[e](flat[mask])))
 
         return out.reshape(*shape[:-1], -1)
 
@@ -151,6 +150,7 @@ class SharedBasisGlobalResidualFFN(nn.Module):
         shared_V: torch.Tensor,
         global_residual: torch.Tensor,
         activation_fn: nn.Module,
+        fc2_bias: Optional[torch.Tensor] = None,
     ):
         super().__init__()
         hidden_dim = shared_weight_1.shape[1]
@@ -163,8 +163,10 @@ class SharedBasisGlobalResidualFFN(nn.Module):
 
         W_shared = shared_U @ torch.diag(shared_S) @ shared_V
         W_full = W_shared + global_residual
-        self.fc2 = nn.Linear(intermediate_dim, hidden_dim, bias=False)
+        self.fc2 = nn.Linear(intermediate_dim, hidden_dim, bias=fc2_bias is not None)
         self.fc2.weight = nn.Parameter(W_full)
+        if fc2_bias is not None:
+            self.fc2.bias = nn.Parameter(fc2_bias.clone())
 
         self.act = activation_fn
 
@@ -182,6 +184,7 @@ def extract_svd_only(
     fc2_weight: torch.Tensor,
     shared_basis_rank: int,
     activation_fn: nn.Module,
+    fc2_bias: Optional[torch.Tensor] = None,
 ) -> SVDOnlyFFN:
     """D1: Truncated SVD of fc2 only. No experts."""
     U, S, Vh = torch.linalg.svd(fc2_weight.float(), full_matrices=False)
@@ -192,7 +195,26 @@ def extract_svd_only(
         shared_S=S[:shared_basis_rank],
         shared_V=Vh[:shared_basis_rank, :],
         activation_fn=activation_fn,
+        fc2_bias=fc2_bias,
     )
+
+
+def balanced_neuron_groups(fc1_weight: torch.Tensor, num_groups: int, seed: int) -> np.ndarray:
+    """
+    k-means over fc1 rows with equal group sizes.
+
+    Plain k-means on these weights is degenerate (most neurons land in one group), so
+    neurons are matched to centroids with a fixed capacity per centroid.
+    """
+    rows = fc1_weight.float().numpy()
+    rows = rows / (np.linalg.norm(rows, axis=1, keepdims=True) + 1e-8)
+    centers = MiniBatchKMeans(n_clusters=num_groups, n_init=5, random_state=seed).fit(rows).cluster_centers_
+    slots = np.arange(len(rows)) % num_groups  # capacity: len(rows) / num_groups each
+    cost = ((rows[:, None] - centers[None]) ** 2).sum(-1)[:, slots]
+    row, col = linear_sum_assignment(cost)
+    groups = np.empty(len(rows), dtype=np.int64)
+    groups[row] = slots[col]
+    return groups
 
 
 def extract_disjoint_experts(
@@ -209,77 +231,39 @@ def extract_disjoint_experts(
     """
     D2/D7: Disjoint expert extraction without shared basis.
 
-    Partitions neurons into E disjoint groups (MoEfication-style).
+    Partitions neurons into E equal disjoint groups (MoEfication-style).
     Each expert has a subset of fc2 columns and corresponding fc1 rows.
 
+    The module has no router yet. The returned labels give, for each calibration token,
+    the group that contributes most to the FFN output; fit a router on them (or use
+    RandomRouter) and assign it to module.router.
+
     Args:
-        random_grouping: If True, assign neurons randomly (D4-style).
+        random_grouping: If True, group neurons randomly instead of by k-means.
         seed: Random seed for k-means and random grouping.
     """
     intermediate_dim = fc1_weight.shape[0]
-    tokens_per_expert = intermediate_dim // num_experts
-
-    rng = np.random.RandomState(seed)
-
     if random_grouping:
-        neuron_assignments = rng.permutation(intermediate_dim)
+        groups = np.random.RandomState(seed).permutation(np.arange(intermediate_dim) % num_experts)
     else:
-        # Cluster fc1 weight rows (one row per neuron)
-        w1_np = fc1_weight.float().numpy()
-        kmeans = MiniBatchKMeans(n_clusters=num_experts, n_init=5, random_state=seed)
-        neuron_assignments_labels = kmeans.fit_predict(w1_np)
-        neuron_assignments = neuron_assignments_labels
+        groups = balanced_neuron_groups(fc1_weight, num_experts, seed)
 
-    expert_fc1_weights = []
-    expert_fc1_biases = []
-    expert_fc2_weights = []
-    expert_fc2_biases = []
-
-    for e in range(num_experts):
-        if random_grouping:
-            start = e * tokens_per_expert
-            end = (e + 1) * tokens_per_expert if e < num_experts - 1 else intermediate_dim
-            neuron_mask = np.zeros(intermediate_dim, dtype=bool)
-            neuron_mask[neuron_assignments[start:end]] = True
-        else:
-            neuron_mask = (neuron_assignments == e)
-
-        if not neuron_mask.any():
-            neuron_mask[e] = True
-
-        idx = torch.from_numpy(np.where(neuron_mask)[0]).long()
-        expert_fc1_weights.append(fc1_weight[idx].clone())
-        expert_fc1_biases.append(
-            fc1_bias[idx].clone() if fc1_bias is not None else None
-        )
-        expert_fc2_weights.append(fc2_weight[:, idx].clone())
-        expert_fc2_biases.append(
-            fc2_bias.clone() if fc2_bias is not None else None
-        )
-
+    index = [torch.from_numpy(np.flatnonzero(groups == e)) for e in range(num_experts)]
     module = DisjointExpertFFN(
-        expert_fc1_weights=expert_fc1_weights,
-        expert_fc1_biases=expert_fc1_biases,
-        expert_fc2_weights=expert_fc2_weights,
-        expert_fc2_biases=expert_fc2_biases,
+        expert_fc1_weights=[fc1_weight[i].clone() for i in index],
+        expert_fc1_biases=[fc1_bias[i].clone() if fc1_bias is not None else None for i in index],
+        expert_fc2_weights=[fc2_weight[:, i].clone() for i in index],
+        expert_fc2_biases=[fc2_bias.clone() if fc2_bias is not None else None for _ in index],
         activation_fn=activation_fn,
     )
 
-    # Also compute cluster labels for router training
-    if random_grouping:
-        cluster_labels = np.zeros(activations.shape[0], dtype=np.int64)
-    else:
-        # Assign tokens to expert based on which neuron cluster fires most
-        with torch.no_grad():
-            act_np = activations.float().numpy()
-            cluster_labels = kmeans.predict(
-                fc1_weight.float().numpy()  # placeholder; real labels need token→neuron mapping
-            )
-            # Use activation-based k-means instead
-            act_kmeans = MiniBatchKMeans(n_clusters=num_experts, n_init=5, random_state=seed)
-            cluster_labels = act_kmeans.fit_predict(act_np)
-
-    return module, cluster_labels
+    labels = []
+    with torch.no_grad():
+        for x in activations.float().split(8192):
+            z = activation_fn(nn.functional.linear(x, fc1_weight.float(), None if fc1_bias is None else fc1_bias.float()))
+            contribution = [(z[:, i] @ fc2_weight[:, i].float().T).norm(dim=1) for i in index]
+            labels.append(torch.stack(contribution, 1).argmax(1))
+    return module, torch.cat(labels).numpy()
 
 
 def extract_global_residual(
@@ -288,6 +272,7 @@ def extract_global_residual(
     fc2_weight: torch.Tensor,
     shared_basis_rank: int,
     activation_fn: nn.Module,
+    fc2_bias: Optional[torch.Tensor] = None,
 ) -> SharedBasisGlobalResidualFFN:
     """D3: Shared basis + global residual (mean residual), no routing."""
     U, S, Vh = torch.linalg.svd(fc2_weight.float(), full_matrices=False)
@@ -302,4 +287,5 @@ def extract_global_residual(
         shared_V=Vh[:shared_basis_rank, :],
         global_residual=global_residual,
         activation_fn=activation_fn,
+        fc2_bias=fc2_bias,
     )

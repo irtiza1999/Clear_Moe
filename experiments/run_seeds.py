@@ -103,6 +103,7 @@ def run_one_seed(config: dict, device: torch.device, seed: int) -> Dict:
         num_experts=num_experts,
         shared_basis_rank=basis_rank,
         device=device,
+        seed=seed,
     )
     routers = fit_all_routers(model, expertized, activations, config, device)
 

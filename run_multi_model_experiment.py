@@ -1,4 +1,4 @@
-﻿"""
+"""
 CLEAR-MoE Multi-Model Cross-Backbone Experiment
 ================================================
 Runs the full CLEAR-MoE pipeline on FIVE backbones to validate that the
@@ -295,33 +295,16 @@ def run_backbone(
                 dense_top1 = cls["top1"]
 
             elif cfg_id == "D3":
-                # Shared basis + global residual (exact reconstruction)
-                # Use original weights directly to guarantee algebraic exactness
+                # Shared basis + full residual (exact reconstruction)
+                from clear_moe.baselines import extract_global_residual
                 from clear_moe.extraction import _get_module, _get_ffn_weights, _detect_activation
-
-                class _ExactFFN(nn.Module):
-                    def __init__(self, fc1_w, fc1_b, fc2_w, fc2_b, act_fn):
-                        super().__init__()
-                        out1, in1 = fc1_w.shape
-                        self.fc1 = nn.Linear(in1, out1, bias=fc1_b is not None)
-                        self.fc1.weight = nn.Parameter(fc1_w.clone())
-                        if fc1_b is not None:
-                            self.fc1.bias = nn.Parameter(fc1_b.clone())
-                        out2, in2 = fc2_w.shape
-                        self.fc2 = nn.Linear(in2, out2, bias=fc2_b is not None)
-                        self.fc2.weight = nn.Parameter(fc2_w.clone())
-                        if fc2_b is not None:
-                            self.fc2.bias = nn.Parameter(fc2_b.clone())
-                        self.act = act_fn
-                    def forward(self, x):
-                        return self.fc2(self.act(self.fc1(x)))
-
                 replacements = {}
                 for name in selected_names:
-                    ffn    = _get_module(base_model, name)
+                    ffn = _get_module(base_model, name)
                     fc1_w, fc1_b, fc2_w, fc2_b = _get_ffn_weights(ffn)
-                    act_fn = _detect_activation(ffn)
-                    replacements[name] = _ExactFFN(fc1_w, fc1_b, fc2_w, fc2_b, act_fn).to(device)
+                    replacements[name] = extract_global_residual(
+                        fc1_w, fc1_b, fc2_w, min(fc2_w.shape) // 2, _detect_activation(ffn), fc2_b
+                    ).to(device)
                 replace_ffn_with_moe(model_copy, selected_names, replacements)
 
                 cls  = evaluate_classification(model_copy, eval_loader, device)
@@ -343,16 +326,8 @@ def run_backbone(
                 # â”€â”€ Shared basis + k-means + RANDOM routing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
                 from clear_moe.moe_builder import build_moe_modules_from_expertized
 
-                class _RandomRouter(nn.Module):
-                    def __init__(self, n):
-                        super().__init__()
-                        self.n = n
-                    def forward(self, x):
-                        idx = torch.randint(0, self.n, (x.shape[0],), device=x.device)
-                        w   = torch.ones(x.shape[0], device=x.device)
-                        return idx, w, None
-
-                rand_routers = {n: _RandomRouter(num_experts) for n in expertized}
+                from clear_moe.router import RandomRouter
+                rand_routers = {n: RandomRouter(num_experts) for n in expertized}
                 moe_modules  = build_moe_modules_from_expertized(
                     expertized, rand_routers, base_model, config
                 )

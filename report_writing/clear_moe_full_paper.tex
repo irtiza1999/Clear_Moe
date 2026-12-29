@@ -3,6 +3,8 @@
 % The preceding line is only needed to identify funding in the first footnote. If that is unneeded, please comment it out.
 %Template version as of 6/27/2024
 
+\usepackage{iftex}
+\ifXeTeX\usepackage[T1]{fontenc}\fi  % Tectonic/XeTeX: without this the Times font, bold and italics are lost
 \usepackage{cite}
 \usepackage{amsmath,amssymb,amsfonts}
 \usepackage{algorithmic}
@@ -35,7 +37,7 @@
 
 %───────────────────────────────────────────────────────────────────────────────────
 \begin{abstract}
-We present \textbf{CLEAR-MoE}, a four-phase post-training pipeline that converts a frozen pretrained vision transformer (ViT) into a sparse mixture-of-experts (MoE) model without updating backbone weights. The pipeline (i)~scores FFN layers by sparsity, clusterability, and output sensitivity; (ii)~decomposes selected layers into a shared low-rank SVD basis plus per-cluster residual experts ($k$-means); (iii)~fits lightweight routers supervised by cluster labels; and (iv)~dispatches tokens via pluggable CUDA backends. On Imagenette with DeiT-Small, CLEAR-MoE retains 99.9\% of dense accuracy (86.70\,$\pm$\,0.02\% vs.\ 86.73\%). Our ablations isolate a consistent empirical finding: the shared SVD basis is the dominant accuracy-preserving component. Random routing, learned routing, and three router architectures yield numerically similar results spanning at most 0.06\,pp (86.62--86.68\%), and accuracy remains stable across SVD rank, expert count $E \in \{2,\ldots,8\}$, calibration size $N\in\{50,\ldots,500\}$, and random seed. This finding generalizes across five ViT backbones (DeiT-T/S/B, ViT-S/B, 5.7M--86.6M parameters), with $|\Delta|{\leq}0.10$\,pp across all configurations. On a GTX\,960, routing and scatter-gather overhead make CLEAR-MoE FFN 1.3--1.7$\times$ slower than dense. A dispatch microbenchmark indicates that routing (AI\,=\,1.9\,FLOPs/B) is an order of magnitude more memory-bound than expert GEMMs (AI\,=\,22.7), identifying fused dispatch kernels as a plausible optimization target.
+We present \textbf{CLEAR-MoE}, a four-phase post-training pipeline that converts a frozen pretrained vision transformer (ViT) into a mixture-of-experts (MoE) model without updating backbone weights. The pipeline (i)~scores FFN layers by sparsity, clusterability, and output sensitivity; (ii)~decomposes selected layers into a shared low-rank SVD basis plus one low-rank residual expert per $k$-means token cluster, fitted in closed form; (iii)~fits lightweight routers supervised by cluster labels; and (iv)~dispatches tokens via pluggable CUDA backends. We compare it with an equal-rank control whose experts are fitted on random token groups and routed at random. At default ranks (0.97$\times$ dense FFN multiplications), CLEAR-MoE keeps at least 99.7\% of dense Imagenette accuracy on five ViT backbones, but the control does nearly as well on all except DeiT-T. At small ranks (0.58$\times$), cluster-specific experts beat the control by 1.3--8.1\,pp on four of five backbones (three seeds each), while accuracy falls 1.4--24.9\,pp below dense. Expert specialization therefore matters only under strong compression. The converted model is not faster: on an RTX\,4070\,Ti\,SUPER, DeiT-Small takes 1.54$\times$ the dense latency at batch size 8 and 1.11$\times$ at 128, because routing and dispatch cost more time than the smaller matrices save.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -53,16 +55,16 @@ Vision transformers (ViTs) \cite{dosovitskiy2021vit} devote roughly two-thirds o
 CLEAR-MoE addresses all three with the following contributions:
 
 \begin{itemize}[leftmargin=*,noitemsep]
-\item \textbf{Calibration-driven layer scoring}: composite score $\mathcal{S}(l) = 0.4\,\text{sparsity} + 0.4\,\text{clusterability} - 0.2\,\text{sensitivity}$ selects FFN layers that cluster well and tolerate perturbation, automatically excluding high-sensitivity layers (e.g., block~0, sensitivity~$=$~0.946).
+\item \textbf{Calibration-driven layer scoring}: composite score $\mathcal{S}(l) = 0.4\,\text{sparsity} + 0.4\,\text{clusterability} - 0.2\,\text{sensitivity}$ selects FFN layers that cluster well and tolerate perturbation, automatically excluding high-sensitivity layers (e.g., block~0, sensitivity~$=$~0.949).
 
-\item \textbf{Shared-basis decomposition}: fc2 is decomposed into a shared truncated-SVD basis plus per-cluster residuals; fc1 is shared identically across all experts. This preserves common visual structure while allowing per-cluster specialization.
+\item \textbf{Shared-basis decomposition}: fc2 is decomposed into a shared truncated-SVD basis plus one low-rank expert per token cluster, fitted by least squares; fc1 is shared identically across all experts.
 
-\item \textbf{Hardware-transparent latency study}: all timing on a single GTX\,960 (4\,GB, 112\,GB/s) with \texttt{cuda.synchronize()}-fenced p50 reporting (100 forward passes), indicating that routing overhead (not expert arithmetic) is a likely bottleneck.
+\item \textbf{Hardware-transparent latency study}: p50 latency of every configuration, timed with \texttt{cuda.synchronize()}, on an RTX\,4070\,Ti\,SUPER, and of the dispatch backends on that GPU and a GTX\,960, showing that routing costs more time than the converted FFN saves.
 
-\item \textbf{Comprehensive ablation}: decomposition (D0--D8), layer selection (L0--L10), dispatch backends, expert count, SVD rank, router architecture, calibration size, and random seed, establishing which design choices actually matter.
+\item \textbf{Controlled ablation}: decomposition (D0--D8), layer selection (L0--L10), dispatch backends, expert count, SVD rank, router architecture, calibration size, and random seed, at default and small ranks, with paired significance tests against a control of equal expert rank.
 \end{itemize}
 
-\noindent\textbf{Scope.} All measured results use a single GTX\,960. No claims are made about data-center GPUs, distributed setups, or larger datasets. Multi-device throughput projections are modelled analytically using PCIe Gen3$\times$16 bandwidth; no NCCL runs were performed.
+\noindent\textbf{Scope.} Model latency is measured on one RTX\,4070\,Ti\,SUPER (16\,GB, 672\,GB/s); the dispatch benchmark is measured on that GPU and on a GTX\,960 (4\,GB, 112\,GB/s). No claims are made about data-center GPUs, distributed setups, or larger datasets. Multi-device throughput projections are modelled analytically using PCIe Gen3$\times$16 bandwidth; no NCCL runs were performed.
 
 %â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 \section{Related Work}
@@ -84,16 +86,16 @@ CLEAR-MoE addresses all three with the following contributions:
 MoEfication \cite{zhang2022moefication}  & ViT  & N/A       & $\sim$99\%     & N/A                 & Disjoint $k$-means \\
 D2DMoE \cite{d2dmoe2024}$^{\ddagger}$    & ViT-B/16 & A100  & $\sim$99\%     & $-$30\%             & Dynamic-$k$ disjoint \\
 Berisha \cite{berisha2025cvpr}$^{\ddagger}$ & DeiT-B & N/A  & 98\%           & $-$36.3\%$\dagger$  & Variance-based disjoint \\
-\textbf{CLEAR-MoE (ours)}               & \textbf{DeiT-T/S/B, ViT-S/B} & \textbf{GTX\,960} & \textbf{99.9\%} & $+$1.3--1.7$\times$ & \textbf{Shared SVD + residuals} \\
+\textbf{CLEAR-MoE (ours)}               & \textbf{DeiT-T/S/B, ViT-S/B} & \textbf{RTX\,4070\,Ti\,S} & $\geq$\textbf{99.7\%} & $+$11 to $+$54\%$^{*}$ & \textbf{Shared SVD + residuals} \\
 \bottomrule
-\multicolumn{6}{l}{\footnotesize D2DMoE latency on A100 (2\,TB/s); CLEAR-MoE on GTX\,960 (112\,GB/s). Bandwidth 18$\times$ lower.}
+\multicolumn{6}{l}{\footnotesize $^{*}$DeiT-S, batch 128 and 8. Default ranks; 672\,GB/s, vs.\ 2\,TB/s for the A100 used by D2DMoE.}
 \end{tabular}
 }
 \end{table}
 
-\textbf{Vision MoE training.} V-MoE \cite{riquelme2021vmoe} demonstrated that sparse patch routing matches dense quality at $\sim$50\% active compute for 15B-parameter ViTs. AdaMV-MoE \cite{chen2023adamvmoe} showed late transformer layers benefit most from expertization, a heuristic our composite score can override when sensitivity signals contradict it. DynamicViT \cite{rao2021dynamicvit} and A-ViT \cite{yin2022avit} achieve token-level sparsification via halting gates, complementary to our FFN-level approach.
+\textbf{Vision MoE training.} V-MoE \cite{riquelme2021vmoe} demonstrated that sparse patch routing matches dense quality at $\sim$50\% active compute for 15B-parameter ViTs. AdaMV-MoE \cite{chen2023adamvmoe} showed late transformer layers benefit most from expertization, which agrees with our small-rank results (Table~\ref{tab:ablation}). DynamicViT \cite{rao2021dynamicvit} and A-ViT \cite{yin2022avit} achieve token-level sparsification via halting gates, complementary to our FFN-level approach.
 
-\textbf{MoE runtime systems.} TUTEL \cite{hwang2023tutel} achieves 3.11$\times$ speedup via 2D all-to-all on 128 GPUs. Brainstorm \cite{brainstorm2023} shows profile-guided dispatch yields 5$\times$ speedup over DeepSpeed for SwinV2-MoE. Lancet \cite{lancet2024} reduces non-overlapping communication by 77\% via whole-graph overlap. These systems target high-bandwidth multi-GPU clusters; CLEAR-MoE studies the single-consumer-GPU regime where bandwidth is 18$\times$ lower.
+\textbf{MoE runtime systems.} TUTEL \cite{hwang2023tutel} achieves 3.11$\times$ speedup via 2D all-to-all on 128 GPUs. Brainstorm \cite{brainstorm2023} shows profile-guided dispatch yields 5$\times$ speedup over DeepSpeed for SwinV2-MoE. Lancet \cite{lancet2024} reduces non-overlapping communication by 77\% via whole-graph overlap. These systems target high-bandwidth multi-GPU clusters; CLEAR-MoE studies the single-consumer-GPU regime where bandwidth is 3--18$\times$ lower.
 
 
 %â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -104,7 +106,7 @@ CLEAR-MoE converts a frozen pretrained ViT into a selectively expertised model t
 
 \begin{figure}[!t]
 \centering
-\includegraphics[width=\columnwidth]{../figures/clear_moe_pipeline_real.png}
+\includegraphics[width=\columnwidth]{../figures/clear_moe_pipeline.png}
 \caption{CLEAR-MoE pipeline. A frozen pretrained ViT yields calibration activations; scored FFN layers are decomposed into a shared SVD basis plus per-cluster residual experts; lightweight routers are fitted on $k$-means labels; inference uses pluggable CUDA dispatch backends.}
 \label{fig:pipeline}
 \end{figure}
@@ -120,7 +122,7 @@ Each FFN layer $l$ receives a composite score:
 \mathcal{S}(l) = 0.4\,\text{sparsity}(l) + 0.4\,\text{clusterability}(l) - 0.2\,\text{sensitivity}(l)
 \label{eq:score}
 \end{equation}
-where \emph{sparsity} is the fraction of activation magnitudes below 0.01; \emph{clusterability} is the Silhouette score of $k$-means with $k{=}E$ on the calibration activations; and \emph{sensitivity} is the normalized logit change when the layer's FFN output is zeroed. Sensitivity is \emph{subtracted} because high sensitivity implies high degradation risk if expertized. The top-$k{=}L/2$ layers by $\mathcal{S}$ are selected; the remaining layers retain their original dense FFN. Table~\ref{tab:layer_scores_main} reports per-layer scores for DeiT-Small (200-image calibration); block~0 ranks last due to sensitivity~$=$~0.946.
+where \emph{sparsity} is the fraction of activation magnitudes below 0.01; \emph{clusterability} is the Silhouette score of $k$-means with $k{=}E$ on the calibration activations, in $[-1,1]$; and \emph{sensitivity} is the normalized logit change when the layer's FFN output is zeroed. Sensitivity is \emph{subtracted} because high sensitivity implies high degradation risk if expertized. The top-$k{=}L/2$ layers by $\mathcal{S}$ are selected; the remaining layers retain their original dense FFN. Table~\ref{tab:layer_scores_main} reports per-layer scores for DeiT-Small (200-image calibration); block~0 ranks last due to sensitivity~$=$~0.949. Silhouette values are close to zero (0.024--0.045), so the token activations have little cluster structure, and the ranking among blocks 1--11 is decided by small differences.
 
 \begin{table}[!t]
 \caption{Per-layer composite scores, DeiT-Small (200-image calibration). Composite $= 0.4{\cdot}\text{sp} + 0.4{\cdot}\text{cl} - 0.2{\cdot}\text{se}$. Bold = selected (top-$k{=}6$).}
@@ -132,18 +134,18 @@ where \emph{sparsity} is the fraction of activation magnitudes below 0.01; \emph
 \toprule
 \textbf{Block} & \textbf{Sparsity} & \textbf{Clusterab.} & \textbf{Sensitivity} & \textbf{Composite} \\
 \midrule
-\textbf{blocks.1} & 0.180 & 0.526 & 0.171 & \textbf{0.248} \\
-\textbf{blocks.4} & 0.152 & 0.518 & 0.109 & \textbf{0.246} \\
-\textbf{blocks.5} & 0.152 & 0.520 & 0.113 & \textbf{0.246} \\
-\textbf{blocks.3} & 0.149 & 0.519 & 0.113 & \textbf{0.245} \\
-\textbf{blocks.6} & 0.147 & 0.522 & 0.123 & \textbf{0.243} \\
-\textbf{blocks.2} & 0.141 & 0.518 & 0.147 & \textbf{0.234} \\
-blocks.7  & 0.147 & 0.519 & 0.162 & 0.234 \\
-blocks.11 & 0.134 & 0.516 & 0.149 & 0.230 \\
-blocks.9  & 0.135 & 0.518 & 0.167 & 0.228 \\
-blocks.8  & 0.142 & 0.512 & 0.175 & 0.227 \\
-blocks.10 & 0.171 & 0.514 & 0.252 & 0.224 \\
-blocks.0  & 0.210 & 0.516 & 0.946 & 0.101 \\
+\textbf{blocks.5} & 0.152 & 0.045 & 0.116 & \textbf{0.056} \\
+\textbf{blocks.1} & 0.180 & 0.045 & 0.172 & \textbf{0.056} \\
+\textbf{blocks.4} & 0.152 & 0.036 & 0.112 & \textbf{0.053} \\
+\textbf{blocks.6} & 0.147 & 0.044 & 0.124 & \textbf{0.051} \\
+\textbf{blocks.3} & 0.149 & 0.038 & 0.119 & \textbf{0.051} \\
+\textbf{blocks.11} & 0.134 & 0.035 & 0.149 & \textbf{0.038} \\
+blocks.7 & 0.147 & 0.029 & 0.164 & 0.038 \\
+blocks.2 & 0.141 & 0.029 & 0.152 & 0.038 \\
+blocks.10 & 0.171 & 0.045 & 0.254 & 0.036 \\
+blocks.9 & 0.135 & 0.034 & 0.167 & 0.034 \\
+blocks.8 & 0.142 & 0.024 & 0.177 & 0.031 \\
+blocks.0 & 0.211 & 0.030 & 0.949 & $-$0.094 \\
 \bottomrule
 \end{tabular}
 }
@@ -151,189 +153,197 @@ blocks.0  & 0.210 & 0.516 & 0.946 & 0.101 \\
 
 \subsection{Phase 3: Expert Extraction}
 
-For each selected layer, fc2 ($W_2 \in \mathbb{R}^{d \times d_\text{ffn}}$) is decomposed via truncated SVD; fc1 is shared identically across all experts:
+For each selected layer, fc2 ($W_2 \in \mathbb{R}^{d \times d_\text{ffn}}$, bias $b_2$) is decomposed via truncated SVD; fc1 is shared identically across all experts:
 \begin{equation}
-y = \underbrace{W_\text{shared}}_{\text{SVD-}r\text{ approx.}} \!\cdot z + \underbrace{W_{e^*}^\text{res}}_{\text{cluster residual}} \!\cdot z, \;\; z = \text{GELU}(\text{fc1}(x))
+y = \underbrace{W_\text{shared}\, z}_{\text{SVD-}r\text{ basis}} + \underbrace{W_{e^*}^\text{res}\, z + b_{e^*}}_{\text{expert of cluster } e^*}, \;\; z = \text{GELU}(\text{fc1}(x))
 \label{eq:decomp}
 \end{equation}
-$W_\text{shared} = U_r\Sigma_r V_r^\top$ retains the top-$r$ singular values (default $r$ = 50\% of matrix rank, $r{=}d/2{=}192$ for DeiT-Small where $W_2{\in}\mathbb{R}^{384\times1536}$ has maximum rank 384; materialised as a dense matrix before inference, with no factorised compute reduction). $k$-means with $k{=}E$ partitions calibration tokens into $E$ clusters; the per-cluster residual is $W_e^\text{res} = (W_2 - W_\text{shared})\cdot s_e$, where $s_e$ scales by the ratio of cluster-mean to global-mean activation norm. Because $s_e$ is a scalar, all residual experts share the same directional component $(W_2 - W_\text{shared})$, differing only in magnitude; a misrouted token therefore receives a different scaling but the same directional correction. During inference, $z$ is computed once and reused for both the shared and residual paths.
+$W_\text{shared} = U_r\Sigma_r V_r^\top$ retains the top-$r$ singular values (default $r{=}d/2$, i.e.\ 192 for DeiT-Small). $k$-means with $k{=}E$ partitions the calibration tokens into clusters $C_1,\ldots,C_E$. Each expert is the best rank-$q$ correction for its own cluster, i.e.\ the solution of
+\begin{equation}
+\min_{\operatorname{rank}(W)\leq q,\; b} \; \sum_{i\in C_e} \big\| R\,z_i + b_2 - (W z_i + b) \big\|_2^2,
+\label{eq:expert}
+\end{equation}
+where $R = W_2 - W_\text{shared}$. This has a closed form. Let $\mu_e$ be the mean of $R z_i$ over $C_e$, and let $P_e$ project onto the top-$q$ principal directions of the centred outputs $R z_i - \mu_e$. Then $W_e^\text{res} = P_e R$ and $b_e = b_2 + (I - P_e)\mu_e$. The default is $q{=}r/2$. Experts of different clusters therefore correct different output directions, and no gradient training is involved. The basis and the experts are stored as factor pairs, so a converted FFN needs $4d^2 + 5d(r{+}q)$ multiplications per token instead of $8d^2$: a factor of 0.97 at the default ranks, and 0.58 at $r{=}d/12$. During inference, $z$ is computed once and reused for both paths.
 
 \subsection{Phase 4: Router Fitting}
 
-A router $g_\theta$ predicts the cluster assignment of each token. The $k$-means labels from Phase~3 provide supervised targets: router training minimizes cross-entropy between $g_\theta(x)$ and cluster label $c$ over the calibration tokens, using AdamW ($\text{lr}{=}10^{-3}$, 5 epochs, cosine decay). Three router architectures are evaluated: \textbf{Linear} ($d\times E$ parameters, 9.2K total), \textbf{MLP} (hidden layer $d/6$, 149K), and \textbf{Adaptive} (confidence-threshold top-1/top-2 escalation, same parameter count as Linear).
+A router $g_\theta$ predicts the cluster assignment of each token. The $k$-means labels from Phase~3 provide supervised targets: router training minimizes cross-entropy between $g_\theta(x)$ and cluster label $c$ over the calibration tokens, using AdamW ($\text{lr}{=}10^{-3}$, 5 epochs, cosine decay). Three router architectures are evaluated: \textbf{Linear} ($d\times E$ parameters, 9.2K total), \textbf{MLP} (hidden layer $d/6$, 149K), and \textbf{Adaptive} (the linear router, plus a weighted second expert for tokens whose top two probabilities differ by less than 0.6).
 
 \subsection{Dispatch Backends}
 
-Three CUDA backends are implemented: (1)~\textbf{Naive}: boolean-mask loop over experts (reference). (2)~\textbf{Grouped}: tokens are sorted by expert index; one GEMM per contiguous sub-batch. No padding; throughput stable under imbalance. (3)~\textbf{cuBLAS}: expert sub-batches are padded to the largest and stacked into a 3D tensor dispatched to a batched GEMM call. Fastest at balanced load; degrades at high imbalance from padding waste.
+Three CUDA backends are implemented: (1)~\textbf{Naive}: boolean-mask loop over experts (reference). (2)~\textbf{Grouped}: tokens are sorted by expert index; one GEMM per contiguous sub-batch. No padding; throughput stable under imbalance. (3)~\textbf{cuBLAS}: expert sub-batches are padded to the largest and stacked into a 3D tensor dispatched to a batched GEMM call. Padding wastes work at high imbalance.
 
 %â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 \section{Experiments}
 \label{sec:results}
 
-\textbf{Setup.} DeiT-Small (22M parameters, $d{=}384$, $d_\text{ffn}{=}1536$, 12 blocks) evaluated on Imagenette (3,925 validation images, 10-class ImageNet subset) with 200-image calibration set, $E{=}4$ experts, AdamW router training (5 epochs, lr\,$10^{-3}$, cosine decay). All timing: p50 of 100 forward passes, batch size 8, GTX\,960 (4\,GB, 112\,GB/s), \texttt{cuda.synchronize()}-fenced.
+\textbf{Setup.} DeiT-Small (22M parameters, $d{=}384$, $d_\text{ffn}{=}1536$, 12 blocks) evaluated on Imagenette (3,925 validation images, 10-class ImageNet subset) with a 200-image calibration set, $E{=}4$ experts, AdamW router training (5 epochs, lr\,$10^{-3}$, cosine decay). Images are preprocessed with the mean, standard deviation and crop of each checkpoint. \emph{Default ranks} are $r{=}d/2$, $q{=}d/4$; \emph{small ranks} are $r{=}d/12$, $q{=}d/24$. $p$-values are exact two-sided McNemar tests on the same images. Router accuracy, load skew and routing entropy are measured on the calibration tokens. Model latency is the p50 of 100 forward passes at batch size 8 and of 10 passes at batch size 128 (RTX\,4070\,Ti\,SUPER, FP32, median of 3 repeats, no other GPU job).
 
 \subsection{Decomposition Ablation (D0--D8)}
 
-Table~\ref{tab:cls} ablates what each architectural choice contributes to accuracy and latency. Configurations D0--D8 span the design space from dense baseline to shared-basis CLEAR-MoE FFN, isolating the effect of the shared basis, the routing mechanism, and the expert assignment strategy.
+Table~\ref{tab:cls} ablates what each architectural choice contributes to accuracy and latency. D4 is the main control: its experts have the same ranks as those of D6, but they are fitted on random token groups and tokens are routed at random. D6$-$D4 is therefore the benefit of specialization with learned routing. D5 routes tokens at random to cluster-specific experts; it measures the cost of mis-routing and overstates the value of routing if used as the baseline.
 
 \begin{table}[!t]
-\caption{Decomposition ablation (DeiT-Small, Imagenette, $E{=}4$, last-$k$ layers, batch=8, GTX\,960). $\Delta$Top-1 relative to D0. D4/D5 differ only in random seed. D6 and D8 are the same architecture: D6 is the cold-kernel first dispatch; D8 is measured after 3 warm-up passes (steady-state). The 21\,ms gap reflects CUDA JIT overhead on first run.}
+\caption{Decomposition ablation (DeiT-Small, Imagenette, $E{=}4$, last 6 layers, default ranks, seed\,42). $p$: McNemar test against D0. p50 latency in ms at batch size 8 and 128, RTX\,4070\,Ti\,SUPER.}
 \label{tab:cls}
 \centering
 \small
 \setlength{\tabcolsep}{3pt}
 \resizebox{\columnwidth}{!}{%
-\begin{tabular}{clllrrr}
+\begin{tabular}{cclcrrrrr}
 \toprule
-\textbf{ID} & \textbf{Shared fc1} & \textbf{Shared fc2} & \textbf{Router} & \textbf{Top-1} & $\boldsymbol{\Delta}$\textbf{pp} & \textbf{p50 ms} \\
+\textbf{ID} & \textbf{Shared} & \textbf{Experts} & \textbf{Routing} & \textbf{Top-1} & $\boldsymbol{\Delta}$\textbf{pp} & $\boldsymbol{p}$ & \textbf{B=8} & \textbf{B=128} \\
 \midrule
-D0 & -- & -- & None (dense) & 86.73\% & $+$0.00 & 59.6 \\
+D0 & -- & None (dense) & -- & 87.16\% & -- & -- & 5.10 & 74.4 \\
 \midrule
-D1 & \checkmark & SVD rank-$r$ & None & 86.55\% & $-$0.18 & 59.7 \\
-D2 & \ding{55} & Disjoint & Random & 66.42\% & $-$20.31 & 49.4 \\
-D3 & \checkmark & Full residual & None & 86.73\% & $+$0.00 & 59.9 \\
-D4/D5 & \checkmark & $k$-means res. & Random & 86.62--65\% & $-$0.08--11 & 92.2 \\
-D6/D8 & \checkmark & $k$-means res. & Linear (learned) & 86.65\% & $-$0.08 & 78.8--100.3 \\
-D7 & \ding{55} & Disjoint & $k$-means & 65.22\% & $-$21.51 & 48.0 \\
+D1 & \checkmark & None (basis only) & -- & 84.76\% & $-$2.39 & $<$0.001 & 4.93 & 72.7 \\
+D2 & \ding{55} & Random groups & Random & 75.49\% & $-$11.67 & $<$0.001 & 9.52 & 66.1 \\
+D3 & \checkmark & Full residual & -- & 87.16\% & $\pm$0.00 & 1.00 & 5.11 & 74.2 \\
+D4 & \checkmark & Random groups & Random & 87.08\% & $-$0.08 & 0.83 & 7.99 & 81.9 \\
+D5 & \checkmark & $k$-means & Random & 86.68\% & $-$0.48 & 0.08 & 7.94 & 82.0 \\
+D6 & \checkmark & $k$-means & Learned & 87.03\% & $-$0.13 & 0.66 & 7.85 & 82.7 \\
+D7 & \ding{55} & $k$-means & Learned & 79.31\% & $-$7.85 & $<$0.001 & 10.52 & 68.6 \\
+D8 & \checkmark & As D6, composite layers & Learned & 87.06\% & $-$0.10 & 0.71 & 7.78 & 83.1 \\
 \bottomrule
-\multicolumn{7}{l}{\footnotesize \ding{55}\,=\,disjoint (no shared fc1); \checkmark\,=\,shared across all tokens.}
+\multicolumn{9}{l}{\footnotesize \checkmark\,=\,fc1 and SVD basis shared by all tokens; \ding{55}\,=\,disjoint neuron groups.}
 \end{tabular}
 }
 \end{table}
 
-\textbf{The shared SVD basis is the dominant accuracy-preserving component.} D3 (shared basis + full global residual, no routing) achieves exact reconstruction: algebraically, $W_\text{shared}{\cdot}z + (W_2{-}W_\text{shared}){\cdot}z = W_2{\cdot}z$, matching D0 at 86.73\%. D2 and D7 (disjoint experts, no shared fc1) collapse to 65--66\% regardless of routing strategy: disjoint expert weights estimated from 200 calibration images fail to generalize. In contrast, D4/D5 (shared basis, \emph{random} routing) retain 86.62--65\%, only 0.08--0.11\,pp below D0; D6/D8 (shared basis, learned routing at 95\% accuracy) achieve an identical $-$0.08\,pp. Routing quality has limited measured impact once the shared basis is present.
+\textbf{The shared layers carry most of the accuracy, and the experts recover the rest.} The disjoint variants D2 and D7, which share no fc1, lose 11.67 and 7.85\,pp. The basis alone (D1) loses 2.39\,pp. Adding rank-$q$ experts closes that gap: D4, D5, D6 and D8 do not differ significantly from dense ($p \geq 0.08$). Cluster-specific experts with learned routing (D6, $-$0.13\,pp) are not better than unspecialized experts (D4, $-$0.08\,pp) at these ranks. D3 confirms that basis plus full residual reproduces the dense layer exactly.
 
-\textbf{No latency reduction on GTX\,960.} CLEAR-MoE FFN (D4--D8) executes shared fc1+fc2 on \emph{all} tokens plus residual paths that collectively process all $T$ tokens ($T/E$ per expert $\times$ $E$ experts), adding approximately one full fc2-equivalent computation; total arithmetic is $\approx\!1.5\times$ dense FFN. On bandwidth-limited memory (112\,GB/s), this incurs 1.3--1.7$\times$ latency overhead (78--100\,ms vs.\ 59.6\,ms). Only disjoint experts (D2/D7) are faster (48--49\,ms) by eliminating the shared path entirely, at the cost of 21\,pp accuracy.
+\textbf{No latency reduction.} At default ranks, D6 takes 7.85\,ms against 5.10\,ms for dense at batch size 8 (1.54$\times$), and 82.7\,ms against 74.4\,ms at batch size 128 (1.11$\times$). The experts save only 3\% of the FFN multiplications, which does not pay for routing, sorting and scattering tokens. The disjoint variants are faster than dense at batch size 128 (0.89$\times$ and 0.92$\times$) but slower at batch size 8, and they lose the most accuracy.
 
 \subsection{Layer-Selection Ablation (L0--L10)}
 \label{sec:ablation}
 
-Table~\ref{tab:ablation} compares all 11 layer-selection strategies on the same MoE configuration ($E{=}4$, $k{=}6$ of 12 FFN layers, composite scoring).
+Table~\ref{tab:ablation} compares all 11 layer-selection strategies on the same MoE configuration ($E{=}4$, $k{=}6$ of 12 FFN layers) at default and small ranks.
 
 \begin{table}[!t]
-\caption{Complete layer-selection ablation (L0--L10). All: DeiT-Small, $E{=}4$, $k{=}6$ layers, linear router, 200-image calibration. L1 avg of 3 seeds. $\Delta$ relative to L0.}
+\caption{Complete layer-selection ablation (L0--L10). DeiT-Small, $E{=}4$, $k{=}6$ layers, linear router, 200-image calibration, seed\,42. L1: mean\,$\pm$\,std over 3 random selections. $\Delta$ in pp relative to L0.}
 \label{tab:ablation}
 \centering
 \small
 \setlength{\tabcolsep}{3pt}
 \resizebox{\columnwidth}{!}{%
-\begin{tabular}{llllrr}
+\begin{tabular}{lllrrrr}
 \toprule
-\textbf{ID} & \textbf{Strategy} & \textbf{Layers} & \textbf{Top-1} & $\boldsymbol{\Delta}$\textbf{pp} & \textbf{p50 ms} \\
+& & & \multicolumn{2}{c}{\textbf{Default ranks}} & \multicolumn{2}{c}{\textbf{Small ranks}} \\
+\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+\textbf{ID} & \textbf{Strategy} & \textbf{Layers} & \textbf{Top-1} & $\boldsymbol{\Delta}$ & \textbf{Top-1} & $\boldsymbol{\Delta}$ \\
 \midrule
-L0  & Dense (no MoE)    & --           & 86.73\%          & $+$0.00 & 57.0 \\
-L1  & Random ($n{=}3$)  & varies       & 86.72$\pm$0.01\% & $-$0.01 & 78.5$\pm$0.8 \\
-L2  & First $k$         & 0--5         & 86.60\%          & $-$0.13 & 79.3 \\
-L3  & Last $k$          & 6--11        & 86.68\%          & $-$0.05 & 80.3 \\
-L4  & Alternating (odd) & 1,3,5,7,9,11 & 86.83\%         & $+$0.10 & 87.2 \\
-L5  & Sparsity only     & 0,1,3,4,5,10 & 86.73\%         & $+$0.00 & 99.1 \\
-L6  & Clusterability    & 1,2,3,5,6,7  & 86.73\%         & $+$0.00 & 88.8 \\
-L7  & High-sensitivity  & 0,1,7,8,9,10 & 86.65\%         & $-$0.08 & 102.5 \\
-L8  & Sp.+Cl.           & 0,1,4,5,6,10 & 86.62\%         & $-$0.10 & 88.8 \\
-L9  & Cl.$-$Se.         & 2,3,4,5,6,11 & 86.68\%         & $-$0.05 & 94.0 \\
-\textbf{L10} & \textbf{Composite (ours)} & \textbf{1--6} & \textbf{86.68\%} & $\boldsymbol{-}$\textbf{0.05} & \textbf{82.4} \\
+L0  & Dense (no MoE) & -- & 87.16\% & -- & 87.16\% & -- \\
+L1 & Random ($n{=}3$) & varies & 87.30$\pm$0.04\% & $+$0.14 & 85.89$\pm$2.32\% & $-$1.27 \\
+L2 & First $k$ & 0--5 & 86.93\% & $-$0.23 & 66.60\% & $-$20.56 \\
+L3 & Last $k$ & 6--11 & 87.21\% & $+$0.05 & 89.48\% & $+$2.32 \\
+L4 & Alternating (odd) & 1,3,5,7,9,11 & 87.03\% & $-$0.13 & 87.67\% & $+$0.51 \\
+L5 & Sparsity only & 0,1,3,4,5,10 & 87.31\% & $+$0.15 & 74.04\% & $-$13.12 \\
+L6 & Clusterability & 1,3,4,5,6,10 & 87.08\% & $-$0.08 & 82.90\% & $-$4.25 \\
+L7 & High-sensitivity & 0,1,7,8,9,10 & 87.16\% & $\pm$0.00 & 84.36\% & $-$2.80 \\
+L8 & Sp.+Cl. & 0,1,4,5,6,10 & 87.36\% & $+$0.20 & 76.51\% & $-$10.65 \\
+L9 & Cl.$-$Se. & 2,3,4,5,6,11 & 87.26\% & $+$0.10 & 82.73\% & $-$4.43 \\
+L10 & Composite & 1,3,4,5,6,11 & 86.96\% & $-$0.20 & 83.24\% & $-$3.92 \\
 \bottomrule
 \end{tabular}
 }
 \end{table}
 
-All 11 policies span only 0.21\,pp (86.62--86.83\%), confirming that \emph{accuracy is policy-insensitive}. The shared basis preserves quality regardless of which 6 blocks are expertized. The composite score's practical value is principled block~0 exclusion (sensitivity\,=\,0.946): L2 (first-$k$) includes block~0 and incurs the worst $-$0.13\,pp drop. L10 avoids it, achieving 82.4\,ms, comparable to L3 (last-$k$, 80.3\,ms) while additionally excluding high-sensitivity blocks. L7 (high-sensitivity, deliberately selecting the most sensitive blocks as a stress-test baseline) achieves only $-$0.08\,pp accuracy loss but is the slowest policy at 102.5\,ms, demonstrating that layer choice affects latency more than accuracy.
+At default ranks the choice of layers does not matter: no policy differs significantly from dense ($p \geq 0.28$). At small ranks it matters more than any other setting. The first six layers lose 20.56\,pp, while the last six gain 2.32\,pp over dense ($p<0.001$). We suspect that this gain is calibration bias, since the calibration images come from the same ten classes as the test images; we did not test this. \textbf{The composite score does not find the best layers.} L10 loses 3.92\,pp, 6.24\,pp worse than simply taking the last six. Across the 12 selections at small ranks, accuracy follows the mean depth of the selected layers (Spearman $\rho{=}0.82$, $p{=}0.001$), not their mean composite score ($\rho{=}0.22$, $p{=}0.48$). The score does exclude block~0, which is part of the three worst selections (L2, L5, L8).
 
 \subsection{Dispatch Strategy Benchmark}
 
-We benchmark three CUDA backends ($B{=}8$, $T{=}1568$, $E{=}4$, GTX\,960) under four imbalance levels (Table~\ref{tab:dispatch_main}). At balanced load, cuBLAS peaks at 728\,K\,tok/s (2.79$\times$ CPU serial). At 80\% imbalance, padding waste collapses cuBLAS to 558\,K\,tok/s ($-$23\%). Grouped dispatch remains stable at 665--747\,K\,tok/s across all imbalance levels. \textbf{Recommendation}: cuBLAS for predictably balanced load; Grouped otherwise.
-
+We benchmark three CUDA backends with $384{\times}384$ experts ($B{=}8$, $T{=}1568$, $E{=}4$) on both GPUs (Table~\ref{tab:dispatch_main}). On the GTX\,960, cuBLAS is fastest at balanced load, but padding makes it 31\% slower at 80\% imbalance, and Grouped is then fastest. On the RTX\,4070\,Ti\,SUPER, Grouped is fastest at every imbalance level. That GPU has 18$\times$ the peak FP32 throughput, but the backends run only 5--7$\times$ faster, which suggests that kernel launches and CPU--GPU synchronisation dominate at this size. \textbf{Recommendation}: Grouped, except for predictably balanced load on GTX\,960-class hardware.
 
 \begin{table}[!t]
-\caption{Dispatch micro-benchmark: 0\% vs.\ 80\% imbalance ($B{=}8$, $T{=}1568$, $E{=}4$, GTX\,960).}
+\caption{Dispatch micro-benchmark, p50 in ms ($B{=}8$, $T{=}1568$, $E{=}4$). RTX\,4070\,Ti\,SUPER: median of 3 runs.}
 \label{tab:dispatch_main}
 \centering
 \small
 \setlength{\tabcolsep}{6pt}
 \begin{tabular}{lrrrr}
 \toprule
-& \multicolumn{2}{c}{\textbf{0\% imb.}} & \multicolumn{2}{c}{\textbf{80\% imb.}} \\
+& \multicolumn{2}{c}{\textbf{GTX\,960}} & \multicolumn{2}{c}{\textbf{RTX\,4070\,Ti\,S}} \\
 \cmidrule(lr){2-3}\cmidrule(lr){4-5}
-\textbf{Backend} & ms & K\,tok/s & ms & K\,tok/s \\
+\textbf{Backend} & 0\% imb. & 80\% imb. & 0\% imb. & 80\% imb. \\
 \midrule
-CPU Serial & 6.01 & 261 & 5.96 & 263 \\
-Naive      & 3.67 & 428 & 3.59 & 437 \\
-Grouped    & 2.36 & \textbf{665} & 2.14 & \textbf{733} \\
-cuBLAS     & \textbf{2.15} & \textbf{728} & 2.81 & 558 \\
+CPU Serial & 6.01 & 5.96 & -- & -- \\
+Naive      & 3.67 & 3.59 & 0.64 & 0.66 \\
+Grouped    & 2.36 & \textbf{2.14} & \textbf{0.36} & \textbf{0.39} \\
+cuBLAS     & \textbf{2.15} & 2.81 & 0.42 & 0.43 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \subsection{Roofline Analysis}
 
-Fig.~\ref{fig:roofline} places each CLEAR-MoE operation on the GTX\,960 roofline (peak FP32: 2.4\,TFLOP/s, BW: 112\,GB/s, ridge: 21.4\,FLOPs/B). Dense FFN (AI\,=\,74.3) and expert GEMMs (AI\,=\,22.7) are compute-bound. The router gate (AI\,=\,1.9) and token sort (AI\,=\,1.0) are \emph{both} deep in the memory-bound regime: 11$\times$ and 21$\times$ below the ridge point. This indicates that routing and token sort are strongly memory-bound (11--21$\times$ below the ridge point), making fused dispatch kernels a plausible high-leverage optimization. Expert GEMMs are already near the compute ceiling and offer diminishing returns.
+Fig.~\ref{fig:roofline} places the operations of the dispatch benchmark on the GTX\,960 roofline (peak FP32: 2.4\,TFLOP/s, BW: 112\,GB/s, ridge: 21.4\,FLOPs/B). Dense FFN (AI\,=\,74.3) and expert GEMMs (AI\,=\,22.7) are compute-bound. The router gate (AI\,=\,1.9) and token sort (AI\,=\,1.0) are \emph{both} deep in the memory-bound regime: 11$\times$ and 21$\times$ below the ridge point. Fused dispatch kernels are therefore a plausible optimization. The RTX\,4070\,Ti\,SUPER has 18$\times$ the compute but only 6$\times$ the bandwidth (44.1\,TFLOP/s, 672\,GB/s), which raises the ridge to 65.6\,FLOPs/B. Expert GEMMs then become memory-bound as well.
 
 \begin{figure}[!t]
 \centering
 \includegraphics[width=\columnwidth]{../figures/roofline.pdf}
-\caption{Roofline for GTX\,960. Blue = compute-bound; orange/red = memory-bound. Router gate (AI\,=\,1.9) is 11$\times$ below the ridge point (21.4\,FLOPs/B); routing, not expert arithmetic, is the primary latency bottleneck.}
+\caption{Roofline for GTX\,960. Blue = compute-bound; orange/red = memory-bound. The router gate (AI\,=\,1.9) is 11$\times$ below the ridge point (21.4\,FLOPs/B).}
 \label{fig:roofline}
 \end{figure}
 
 \subsection{Hyperparameter Sensitivity}
 
-We ablate SVD rank, expert count, router architecture, calibration size, and random seed (Table~\ref{tab:sensitivity_main}); findings are:
+We ablate SVD rank, expert count, router architecture, calibration size, and random seed on the composite-selected layers (Table~\ref{tab:sensitivity_main}):
 
 \begin{table}[!t]
-\caption{Hyperparameter sensitivity summary (DeiT-Small, Imagenette). All ranges $\leq$0.41\,pp.}
+\caption{Hyperparameter sensitivity of D6 (DeiT-Small, Imagenette; dense 87.16\%). Span is in pp.}
 \label{tab:sensitivity_main}
 \centering
 \small
 \setlength{\tabcolsep}{3pt}
 \resizebox{\columnwidth}{!}{%
-\begin{tabular}{llrr}
+\begin{tabular}{llrrrr}
 \toprule
-\textbf{Study} & \textbf{Range tested} & \textbf{Top-1 span} & $\boldsymbol{\Delta}$\textbf{pp} \\
+& & \multicolumn{2}{c}{\textbf{Default ranks}} & \multicolumn{2}{c}{\textbf{Small ranks}} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}
+\textbf{Study} & \textbf{Range tested} & \textbf{Top-1} & \textbf{Span} & \textbf{Top-1} & \textbf{Span} \\
 \midrule
-SVD rank $r$   & 16--256           & 86.62--86.75\%           & 0.13 \\
-Expert count $E$ & 2--16           & 86.39--86.80\%$^*$       & 0.41 \\
-Router arch.   & Lin/MLP/Adaptive  & \textbf{86.68\%} (all)   & 0.00 \\
-Calibration $N$ & 50--500          & 86.55--86.70\%           & 0.15 \\
-Random seed    & 42/123/456        & 86.70$\pm$0.02\%         & 0.05 \\
+SVD rank $r$ & 16--256 & 76.97--87.18\% & 10.22 & \multicolumn{2}{c}{--} \\
+Expert count $E$ & 2--16 & 87.01--87.41\% & 0.41 & 81.22--83.80\% & 2.57 \\
+Router arch. & Lin/MLP/Adaptive & 87.01--87.11\% & 0.10 & 82.90--83.13\% & 0.23 \\
+Calibration $N$ & 50--500 & 86.62--87.36\% & 0.74 & 78.50--84.23\% & 5.73 \\
+Random seed & 42/123/456 & 86.83--87.24\% & 0.41 & 81.91--83.31\% & 1.40 \\
 \bottomrule
-\multicolumn{4}{l}{\footnotesize $^*E{\in}\{2,4,8\}$ spans 0.15\,pp; $E{=}16$ drops 0.26\,pp (calibration instability: 200 images insufficient for 16 clusters).}
+\multicolumn{6}{l}{\footnotesize The rank study varies $r$ itself, with $q{=}r/2$.}
 \end{tabular}
 }
 \end{table}
 
-\textbf{SVD rank} ($r \in \{16, 32, 64, 96, 128, 192, 256\}$): accuracy range is 86.62--86.75\% (0.13\,pp). Reconstruction error decreases monotonically from 0.91 to 0.29, but this improvement does not translate to accuracy. Even $r{=}16$ captures the shared basis sufficiently.
+\textbf{SVD rank} is the setting that matters. D6 loses 10.19\,pp at $r{=}16$, 4.25\,pp at $r{=}32$ and 0.74\,pp at $r{=}64$; from $r{=}128$ it matches dense. Specialization helps only at low rank: D6 beats D4 by 1.0--3.6\,pp for $r \leq 64$ ($p<0.001$), is 1.04\,pp worse at $r{=}96$ ($p<0.001$), and does not differ from $r{=}128$ upward. At $r{=}256$, $r{+}q{=}d$ and the decomposition is lossless.
 
-\textbf{Expert count} ($E \in \{2, 4, 8, 16\}$): accuracy is 86.65--86.80\% for $E\in\{2,4,8\}$; $E{=}16$ drops 0.26\,pp as 200 calibration images provide insufficient statistics to estimate 16 fine-grained clusters. Latency grows $\sim$9\,ms per doubling of $E$ (73\,ms at $E{=}2$ to 98\,ms at $E{=}16$). No empty experts appear at any count.
+\textbf{Expert count}: at default ranks, accuracy stays within 87.01--87.41\% for $E \in \{2,4,8,16\}$. At small ranks it rises from 81.22\% ($E{=}2$) to 83.80\% ($E{=}16$), and the benefit over D4 grows from $-$0.23\,pp (not significant) to $+$2.93\,pp ($p<0.001$). More experts cost time mainly at small batches: 7.4\,ms at $E{=}2$ against 10.0\,ms at $E{=}16$ for batch size 8, but 82.8 against 84.9\,ms for batch size 128.
 
-\textbf{Router architecture}: all three routers (Linear, MLP, Adaptive) achieve identical 86.68\% Top-1. MLP routing accuracy reaches 0.980 vs.\ 0.925 for Linear, a 5.5\,pp improvement in routing precision with zero downstream benefit. The gap between random routing (D4/D5, Table~\ref{tab:cls}) and all learned routers is at most 0.06\,pp (roughly two changed predictions out of 3,925). While this numerically exceeds the 3-seed standard deviation of $\pm$0.02\,pp (Table~\ref{tab:sensitivity_main}, row ``Random seed''), a paired significance test would be needed to confirm a reliable effect; we treat 0.06\,pp as practically negligible. Fig.~\ref{fig:expert_entropy} provides a mechanistic view: despite D6 (learned router) reducing mean per-token routing entropy $3.5\times$ versus D5 (random, $\ln 4{\approx}1.386$\,nats), the accuracy impact is negligible.
+\textbf{Router architecture}: the MLP router predicts cluster labels better than the linear one (0.981 vs.\ 0.934), but Top-1 differs by at most 0.10\,pp among the three routers at default ranks and 0.23\,pp at small ranks. Fig.~\ref{fig:expert_entropy} shows that the linear router is confident: its mean per-token entropy is 0.35\,nats, 4.0$\times$ below random routing. Router accuracy also does not explain where routing helps. Over 15 runs (five backbones, three seeds), the benefit D6$-$D4 is not correlated with router accuracy, which lies between 92 and 97\% throughout ($\rho{=}{-}0.31$, $p{=}0.27$ at small ranks; Fig.~\ref{fig:router_scatter}).
 
 \begin{figure}[!t]
 \centering
 \includegraphics[width=\columnwidth]{../figures/expert_entropy.pdf}
-\caption{Mean per-token routing entropy (nats) per expertized layer. Dashed red = D5 (random routing, max entropy $\ln 4{\approx}1.386$). Blue bars = D6 (learned linear router, mean ${\approx}0.40$\,nats). Despite $3.5\times$ entropy reduction, the D5-vs-D6 accuracy gap is only 0.06\,pp, confirming that routing confidence does not drive accuracy; the shared SVD basis does.}
+\caption{Mean per-token routing entropy of the learned linear router (D6, default ranks) in each converted block of DeiT-Small. Dashed line: random routing (D5), $\ln 4{\approx}1.39$\,nats.}
 \label{fig:expert_entropy}
 \end{figure}
-
-Fig.~\ref{fig:router_scatter} plots accuracy gap against router training across 13 configurations (D5 at $x{=}0$, no trained router); no strong monotonic relationship is visible, consistent with the hypothesis that shared-basis quality governs accuracy regardless of routing quality.
 
 \begin{figure}[!t]
 \centering
 \includegraphics[width=\columnwidth]{../figures/router_scatter.pdf}
-\caption{Accuracy gap ($\Delta$pp relative to dense) vs.\ router training across 13 configurations. D5 (random, no trained router) at $x{=}0$; D6 and cross-backbone routers at measured routing accuracy. No strong monotonic relationship is visible, consistent with the hypothesis that shared-basis quality governs accuracy regardless of routing precision.}
+\caption{Benefit of cluster-specific experts with learned routing over the control (D6$-$D4) vs.\ router accuracy. One point per backbone and seed.}
 \label{fig:router_scatter}
 \end{figure}
 
-\textbf{Calibration size} ($N \in \{50, 100, 200, 500\}$, multiple subsets for $N{<}500$): accuracy spans 86.55--86.70\% across all sizes; $N{=}50$ yields 86.65--86.70\% (within 0.15\,pp of $N{=}500$). Router accuracy climbs from 0.83 to 0.95 as $N$ grows, without accuracy benefit.
+\textbf{Calibration size}: router accuracy climbs from 0.82--0.86 at $N{=}50$ to 0.95 at $N{=}500$. At default ranks this brings no Top-1 benefit. At small ranks, $N{=}50$ is too few (mean 80.4\%, against 83.4\% at $N{=}200$), and $N{=}500$ gives no further gain.
 
-\textbf{Reproducibility}: 86.70\,$\pm$\,0.02\% Top-1 across seeds 42, 123, 456 (full pipeline, composite scoring, $E{=}4$, $N{=}200$).
+\textbf{Reproducibility}: D6 reaches 87.03\,$\pm$\,0.20\% over seeds 42, 123 and 456 at default ranks and 82.73\,$\pm$\,0.73\% at small ranks. Nominally identical seed-42 runs from different studies differ by up to 0.23 and 0.61\,pp, so smaller differences should not be interpreted.
 
 \subsection{Cross-Backbone Generalization}
 \label{sec:cross_backbone}
 
-Table~\ref{tab:multibackbone} tests whether the shared-basis finding extends across architectures. We apply the full CLEAR-MoE pipeline to five backbones spanning 5.7--86.6\,M parameters and two pretraining lineages (DeiT, ViT); all other settings are identical to the DeiT-S ablation ($E{=}4$, $N{=}200$, seed\,42).
+Table~\ref{tab:multibackbone} tests whether these findings extend across architectures. We apply the full CLEAR-MoE pipeline to five backbones spanning 5.7--86.6\,M parameters and two pretraining lineages (DeiT, ViT), with composite-selected layers and three calibration seeds each.
 
 \begin{table}[!t]
-\caption{Cross-backbone generalization (Imagenette, $E{=}4$, $N{=}200$, seed\,42). D5\,=\,random routing; D6\,=\,learned linear router. $|\Delta|{\leq}0.10$\,pp across all 10 configurations.}
+\caption{Cross-backbone results (Imagenette, $E{=}4$, $N{=}200$): $\Delta$Top-1 in pp relative to dense, mean\,$\pm$\,std over three seeds. $^{*}$D6 and D4 differ in the same direction with $p<0.05$ in all three seeds.}
 \label{tab:multibackbone}
 \centering
 \small
@@ -341,26 +351,34 @@ Table~\ref{tab:multibackbone} tests whether the shared-basis finding extends acr
 \resizebox{\columnwidth}{!}{%
 \begin{tabular}{lrrrrrr}
 \toprule
-\textbf{Backbone} & \textbf{Params} & \textbf{Dense} & \textbf{D5\,$\Delta$\,pp} & \textbf{D6\,$\Delta$\,pp} & \textbf{D6 Rtr.\ Acc} & \textbf{D6 Skew} \\
+\textbf{Backbone} & \textbf{Dense} & \textbf{D1} & \textbf{D4} & \textbf{D5} & \textbf{D6} & \textbf{D6$-$D4} \\
 \midrule
-DeiT-T/16 & 5.7\,M  & 75.92\% & $-$0.05 & $+$0.05$^{\dagger}$ & 0.913 & 0.090 \\
-DeiT-S/16 & 22.1\,M & 86.73\% & $-$0.10 & $-$0.05              & 0.925 & 0.099 \\
-ViT-S/16  & 22.1\,M & 76.23\% & $-$0.05 & $-$0.03              & 0.956 & 0.139 \\
-DeiT-B/16 & 86.6\,M & 91.77\% & $-$0.03 & $\pm$0.00            & 0.927 & 0.094 \\
-ViT-B/16  & 86.6\,M & 85.38\% & $-$0.08 & $-$0.10$^{\ddagger}$ & 0.967 & 0.150 \\
+\multicolumn{7}{l}{\emph{Default ranks: $r{=}d/2$, $q{=}d/4$, 0.97$\times$ dense FFN multiplications}} \\
+DeiT-T/16 & 75.87\% & $-$6.02$\pm$0.91 & $-$0.92$\pm$0.42 & $-$1.14$\pm$0.28 & $-$0.20$\pm$0.47 & $+$0.71$^{*}$ \\
+DeiT-S/16 & 87.16\% & $-$2.06$\pm$0.25 & $+$0.14$\pm$0.18 & $-$0.44$\pm$0.28 & $-$0.13$\pm$0.20 & $-$0.26 \\
+ViT-S/16 & 84.00\% & $-$7.40$\pm$1.40 & $-$0.47$\pm$0.17 & $-$0.89$\pm$0.19 & $-$0.24$\pm$0.29 & $+$0.23 \\
+DeiT-B/16 & 92.15\% & $-$0.53$\pm$0.03 & $+$0.07$\pm$0.12 & $+$0.03$\pm$0.05 & $+$0.04$\pm$0.06 & $-$0.03 \\
+ViT-B/16 & 89.45\% & $-$1.11$\pm$0.19 & 0.00$\pm$0.04 & $-$0.20$\pm$0.04 & $-$0.02$\pm$0.06 & $-$0.02 \\
+\midrule
+\multicolumn{7}{l}{\emph{Small ranks: $r{=}d/12$, $q{=}d/24$, 0.58$\times$ dense FFN multiplications}} \\
+DeiT-T/16 & 75.87\% & $-$43.59$\pm$6.27 & $-$23.58$\pm$5.78 & $-$22.34$\pm$4.92 & $-$15.46$\pm$5.69 & $+$8.12$^{*}$ \\
+DeiT-S/16 & 87.16\% & $-$22.90$\pm$4.28 & $-$6.26$\pm$0.43 & $-$7.86$\pm$0.36 & $-$4.42$\pm$0.73 & $+$1.83$^{*}$ \\
+ViT-S/16 & 84.00\% & $-$67.67$\pm$4.72 & $-$27.93$\pm$2.00 & $-$32.77$\pm$2.07 & $-$24.85$\pm$2.13 & $+$3.08$^{*}$ \\
+DeiT-B/16 & 92.15\% & $-$8.47$\pm$0.56 & $-$1.36$\pm$0.28 & $-$2.00$\pm$0.28 & $-$1.39$\pm$0.08 & $-$0.03 \\
+ViT-B/16 & 89.45\% & $-$28.79$\pm$9.93 & $-$3.52$\pm$1.02 & $-$3.58$\pm$1.11 & $-$2.17$\pm$1.35 & $+$1.34$^{*}$ \\
 \bottomrule
-\multicolumn{7}{l}{\footnotesize $^{\dagger}$Single-seed result for this backbone; per-backbone seed variance not characterised.} \\
-\multicolumn{7}{l}{\footnotesize $^{\ddagger}$Highest load skew (0.150); see Discussion.}
 \end{tabular}
 }
 \end{table}
 
-\textbf{Routing differences are numerically small.} Learned routing (D6) provides a marginal numerical advantage over random routing (D5) in 4 of 5 backbones; however, the per-backbone improvements range from 0.02 to 0.10\,pp, too small to confirm without paired significance testing. The one exception is ViT-B/16, where D5 ($-$0.08\,pp) outperforms D6 ($-$0.10\,pp): The ViT-B result coincides with the highest observed load skew (0.150, vs.\ 0.094 for DeiT-B), which may contribute to the difference; no ablation was performed to confirm a causal link. Taken together, these results are consistent with the hypothesis that routing quality has limited impact once the shared SVD basis is present; a definitive claim would require paired prediction-level testing across additional seeds. Fig.~\ref{fig:backbone_comparison} visualises all 10 configurations.
+\textbf{At default ranks, D6 matches dense on every backbone.} No single run differs significantly from dense ($p \geq 0.10$). The control D4 is equally good on the base-size models. Specialization has a consistent benefit only on DeiT-T ($+$0.71\,pp); on DeiT-S, D4 is slightly better ($-$0.26\,pp for D6$-$D4, significant in two of three seeds).
+
+\textbf{At small ranks, specialization helps on four of five backbones}, by $+$1.34 to $+$8.12\,pp, and has no effect on DeiT-B. The benefit also depends on the layers: with the last six layers instead of the composite selection (one seed), D6$-$D4 is only $+$0.13\,pp on DeiT-S ($p{=}0.69$), but still $+$8.23, $+$4.76 and $+$1.76\,pp on DeiT-T, ViT-S and ViT-B ($p<0.001$). The remaining loss is large on the smaller models ($-$15.46\,pp on DeiT-T, $-$24.85\,pp on ViT-S) and moderate on the base-size models ($-$1.39 and $-$2.17\,pp). Mis-routing is costly here: D5 is worse than D6 on every backbone. Fig.~\ref{fig:backbone_comparison} shows both settings.
 
 \begin{figure}[!t]
 \centering
 \includegraphics[width=\columnwidth]{../figures/backbone_comparison.pdf}
-\caption{Accuracy $\Delta$ vs.\ dense for five ViT backbones under D5 (random) and D6 (learned linear) routing (Imagenette, $E{=}4$, $N{=}200$, seed\,42). All deltas within $|\Delta|{\leq}0.10$\,pp. D6 provides marginal numerical advantage in 4 of 5 backbones; D5 outperforms D6 only on ViT-B (highest load skew, 0.150).}
+\caption{Accuracy relative to dense for five ViT backbones: control (D4), random routing (D5) and learned routing (D6). Mean\,$\pm$\,std over three seeds; the two panels have different scales.}
 \label{fig:backbone_comparison}
 \end{figure}
 
@@ -368,33 +386,33 @@ ViT-B/16  & 86.6\,M & 85.38\% & $-$0.08 & $-$0.10$^{\ddagger}$ & 0.967 & 0.150 \
 \section{Discussion}
 \label{sec:discussion}
 
-\textbf{Why routing differences are small.} All residual experts are scalar-conditioned variants of the same matrix $(W_2 - W_\text{shared})$, so mis-routing changes only the scaling factor applied to a token's correction, not its direction. The 0.06\,pp gap between random and learned routing is the direct consequence. Cross-backbone results (Table~\ref{tab:multibackbone}) are consistent across 4 of 5 architectures; a linear router ($<$10K parameters) appears adequate. Expert Choice routing \cite{zhou2022expertchoice}, where experts select their tokens rather than the reverse, achieves better load balance in language models; on DeiT-S, however, random and learned routing differ by at most 0.06\,pp, and all cross-backbone random-routing losses remain within 0.10\,pp of dense, supporting the hypothesis that routing strategy is secondary to decomposition quality.
+\textbf{When expert specialization matters.} At default ranks, the basis and one expert together keep $r{+}q = 3d/4$ of the $d$ output directions of fc2. What is left out is small whichever tokens the expert was fitted on, so clustering and routing have little to add. At small ranks they keep only $d/8$ directions, and it then matters which ones. Cluster-specific experts pick better directions for their tokens and recover part of the loss. This is consistent with the rank sweep, where the benefit of D6 over D4 disappears once $r$ is large. Expert Choice routing \cite{zhou2022expertchoice}, where experts select their tokens rather than the reverse, balances load better in language models; we did not test it.
 
-\textbf{Why CLEAR-MoE is slower on the GTX\,960.} CLEAR-MoE FFN computes shared fc1+fc2 on \emph{all} tokens, then adds residual paths that each process $T/E$ tokens but collectively span all $T$ tokens across $E$ experts, adding approximately one full fc2-equivalent computation. Total arithmetic is $\approx\!1.5\times$ dense FFN. On a bandwidth-limited GPU (112\,GB/s vs.\ 2\,TB/s for an A100), loading shared weights and expert-residual weights across memory dominates. The dispatch micro-benchmark isolates this: routing and token sort (AI\,=\,1.0--1.9) are 11--21$\times$ below the compute ridge. Disjoint experts (D2/D7) are faster (48\,ms) by eliminating shared paths, but sacrifice 21\,pp accuracy. Analytical modelling suggests $\geq$800\,GB/s bandwidth may be needed for latency parity; A100 (2\,TB/s) or H100 (3.35\,TB/s) class hardware are the plausible candidates.
+\textbf{Why CLEAR-MoE is not faster.} fc1 is shared and stays dense, so at least half of the FFN multiplications remain at any rank. The remaining savings do not cover routing and dispatch. Even at $r{=}16$, with 0.54$\times$ the dense FFN multiplications in the converted layers, the model takes 1.04$\times$ the dense latency at batch size 128. The overhead weighs more at small batches: at $r{=}32$ it is 1.50$\times$ at batch size 8 against 1.05$\times$ at 128. The disjoint variants also shrink fc1 and do run faster than dense at batch size 128, but at an accuracy cost of 8--12\,pp.
 
 \textbf{Practical design guidelines.}
-\emph{When to use CLEAR-MoE.} CLEAR-MoE may be well suited when accuracy preservation is non-negotiable and backbone fine-tuning is infeasible: the evaluated DeiT and ViT backbones can be converted with 200 calibration images and no GPU cluster. The method is not competitive with disjoint-expert approaches if latency reduction is the primary goal on consumer hardware.
+\emph{When to use CLEAR-MoE.} In its present form it is a tool for studying post-training expert extraction, not for acceleration. It converts the evaluated DeiT and ViT backbones with 200 calibration images and no fine-tuning, but the result is slower than the dense model on the GPU we tested.
 
-\emph{Choosing $E$ and $r$.} Expert count $E{=}4$ provides a reasonable empirical trade-off: accuracy remains stable from $E{=}2$ to $E{=}8$, and $E{=}4$ balances router overhead with residual expressiveness. For $E{=}16$, our analytical model suggests $\geq$800 calibration images may be needed for stable cluster estimates; this was not directly validated. SVD rank $r$ can be set as low as 16 without consistent measured accuracy reduction on Imagenette; the default $r{=}d/2{\approx}192$ for DeiT-Small is conservative and may waste compute on deep layers.
+\emph{Choosing $E$, $r$ and the layers.} For dense-level accuracy on DeiT-Small, use $r \geq 128$; cluster-specific experts then bring no measurable benefit over unspecialized ones. For stronger compression, use cluster-specific experts, 8--16 of them, at least 100--200 calibration images, and late layers rather than the composite selection.
 
-\emph{Choosing the dispatch backend.} cuBLAS is optimal only for perfectly balanced expert load, which is common in classification but rare in detection/segmentation. For workloads with variable token-to-expert ratios, Grouped dispatch is approximately 31\% faster than cuBLAS at 80\% imbalance and remains comparatively stable across imbalance levels. Naive dispatch is a reference implementation only and is not recommended for latency-sensitive deployment.
+\emph{Choosing the dispatch backend.} Use Grouped dispatch. It was the fastest backend at every imbalance level on the RTX\,4070\,Ti\,SUPER, and at 80\% imbalance on the GTX\,960. cuBLAS was faster only on the GTX\,960 with balanced load. Naive dispatch is a reference implementation only.
 
 \textbf{Limitations.}
-\emph{Backbone and dataset scope.} DeiT-T/S/B and ViT-S/B generalization is confirmed (Table~\ref{tab:multibackbone}); ViT-L, ImageNet-1K, and hierarchical backbones (Swin, ConvNeXt) are not evaluated. Parameter count, memory footprint, and FLOPs versus a same-hardware baseline are not reported.
+\emph{Backbone and dataset scope.} All results use Imagenette, whose ten classes also supply the calibration images; the gain over dense at small ranks in late layers suggests that this favours the converted models. ViT-L, ImageNet-1K, and hierarchical backbones (Swin, ConvNeXt) are not evaluated. $p$-values are not corrected for multiple comparisons, and the hyperparameter and layer studies use one seed.
 
-\emph{Hardware and compute.} CLEAR-MoE is 1.3--1.7$\times$ slower than dense on GTX\,960 (112\,GB/s). Latency parity on high-bandwidth hardware is modelled analytically only; multi-device projections are simulated (PCIe Gen3$\times$16), not measured NCCL runs.
+\emph{Hardware and compute.} Model latency is measured on one GPU with PyTorch eager execution. Multi-device projections are simulated (PCIe Gen3$\times$16), not measured NCCL runs.
 
 %â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 \section{Conclusion}
 \label{sec:conclusion}
 
-CLEAR-MoE demonstrates that post-training expert extraction preserves ${\geq}99.9$\% of dense ViT accuracy via a shared SVD basis plus per-cluster residuals, requiring only 200 calibration images and a single consumer GPU. This finding is consistent across five ViT backbones spanning 5.7--86.6\,M parameters and two pretraining lineages (Table~\ref{tab:multibackbone}), providing preliminary cross-backbone support for the shared-basis hypothesis.
+CLEAR-MoE converts pretrained ViTs into mixture-of-experts models with 200 calibration images, a single consumer GPU and no gradient updates to the backbone. At default ranks it keeps at least 99.7\% of dense accuracy on five backbones spanning 5.7--86.6\,M parameters.
 
-\textbf{Central finding.} The shared SVD basis is the dominant accuracy-preserving component. Routing quality, SVD rank, expert count ($E\in\{2,4,8\}$), and calibration size ($N\in\{50,\ldots,500\}$) are all secondary. Random routing achieves 86.62\%, while learned routing at 98\% accuracy achieves 86.68\%, a 0.06\,pp difference whose statistical reliability would require paired testing to confirm. This simplifies the design space: a 10K-parameter linear router appears sufficient when the shared basis is used. Future extraction work should invest in decomposition quality rather than router expressiveness.
+\textbf{Central finding.} Whether experts need to be specialized depends on the compression. At default ranks, experts fitted on random token groups do as well as cluster-specific ones on most backbones, so accuracy there is not evidence that clustering or routing works. At small ranks, cluster-specific experts with learned routing recover 1.3--8.1\,pp on four of five backbones. Studies of post-training expert extraction should therefore include a control of equal expert rank and test under strong compression.
 
-\textbf{Latency finding.} On a bandwidth-constrained GTX\,960 (112\,GB/s), CLEAR-MoE FFN is 1.3--1.7$\times$ slower than dense because the shared basis forces loading shared weights for \emph{all} tokens. Roofline analysis confirms routing and scatter-gather (AI\,=\,1.0--1.9) are 11--21$\times$ below the ridge point while expert GEMMs (AI\,=\,22.7) are near the compute ceiling. Fused dispatch kernels, not expert arithmetic optimizations, are therefore the most plausible high-leverage engineering target.
+\textbf{Latency finding.} CLEAR-MoE is slower than dense in every setting we measured: 1.54$\times$ at batch size 8 and 1.11$\times$ at 128 for DeiT-Small at default ranks. Reducing multiplications in fc2 alone is not enough, because fc1 stays dense and routing adds its own cost.
 
-\textbf{Future directions.} Evaluate CLEAR-MoE on ViT-L and ImageNet-1K to assess scaling beyond the five backbones validated here. Implement Triton-fused router-dispatch kernels to reduce scatter-gather overhead below the memory-bound bottleneck. Extend the composite layer-scoring criterion to hierarchical backbones (Swin, ConvNeXt) where FFN widths are non-uniform across stages. Empirically evaluate CLEAR-MoE on high-bandwidth hardware (A100/H100 class) to determine whether the projected latency parity materialises in practice.
+\textbf{Future directions.} Compress fc1 as well, since it holds half of the FFN multiplications. Replace the composite score by a criterion that predicts accuracy at small ranks. Evaluate on ImageNet-1K, with calibration images that do not favour the test classes, and on ViT-L and hierarchical backbones (Swin, ConvNeXt). Implement fused router-dispatch kernels to reduce the routing overhead.
 
 
 %â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€

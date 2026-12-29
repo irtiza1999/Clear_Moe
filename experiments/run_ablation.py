@@ -4,16 +4,7 @@ Experiment 1: Core Decomposition Ablation (D0–D8)
 Tests whether the proposed shared-basis + residual-expert decomposition
 outperforms simpler alternatives.
 
-Configurations:
-  D0  Original dense model
-  D1  Shared low-rank basis only; no residual experts
-  D2  Residual experts only; no shared basis
-  D3  Shared basis + one global residual; no routing
-  D4  Shared basis + randomly grouped experts
-  D5  Shared basis + k-means experts + random routing
-  D6  Shared basis + k-means experts + learned router
-  D7  Disjoint experts without the shared basis (MoEfication-style)
-  D8  Proposed full CLEAR-MoE++ (with layer scoring)
+Configurations D0-D8 are listed in clear_moe/baselines.py.
 
 Run:
   python experiments/run_ablation.py --config configs/imagenette_deit_s_preprocessed.yaml
@@ -48,7 +39,7 @@ from clear_moe.models import (
     load_model,
     replace_ffn_with_moe,
 )
-from clear_moe.router import create_router, fit_router, compute_routing_stats
+from clear_moe.router import RandomRouter, compute_routing_stats, create_router, fit_router
 from clear_moe.scoring import score_layers, select_layers
 from experiments.experiment_logger import ExperimentLogger
 
@@ -234,6 +225,8 @@ def main():
     scores = score_layers(activations, base_model, layer_infos, device, calib_loader)
     num_experts = config.get("extraction", {}).get("num_experts", 4)
     basis_rank = config.get("extraction", {}).get("shared_basis_rank") or None
+    # D8 uses the composite score; every other configuration uses the last half.
+    composite = [copy.copy(s) for s in select_layers(scores, strategy="score_top_k", total_layers=len(layer_infos))]
     scores = select_layers(scores, strategy="last_half", total_layers=len(layer_infos))
     selected = [s for s in scores if s.selected]
     selected_names = [s.name for s in selected]
@@ -251,8 +244,7 @@ def main():
     # Extract experts for selected layers
     expertized = {}
     routers = {}
-    if any(d in args.configs for d in ["D2", "D3", "D4", "D5", "D6", "D7", "D8"]):
-        from clear_moe.extraction import extract_all_experts
+    if any(d in args.configs for d in ["D5", "D6"]):
         expertized = extract_all_experts(
             base_model, selected, activations,
             num_experts=num_experts,
@@ -268,8 +260,8 @@ def main():
             logger.warning("Could not save expertized layers checkpoint")
 
     # Fit routers where needed
-    if any(d in args.configs for d in ["D6", "D8"]):
-        from clear_moe.router import fit_all_routers
+    from clear_moe.router import fit_all_routers
+    if "D6" in args.configs:
         routers = fit_all_routers(base_model, expertized, activations, config, device)
 
     # Helper: build a fresh copy of the model with specified replacements
@@ -296,7 +288,7 @@ def main():
                     fc1_w, fc1_b, fc2_w, fc2_b = _get_ffn_weights(ffn)
                     act_fn = _detect_activation(ffn)
                     rank = basis_rank or (min(fc2_w.shape) // 2)
-                    replacements[name] = extract_svd_only(fc1_w, fc1_b, fc2_w, rank, act_fn)
+                    replacements[name] = extract_svd_only(fc1_w, fc1_b, fc2_w, rank, act_fn, fc2_b)
                     replacements[name] = replacements[name].to(device)
                 replace_ffn_with_moe(model_copy, selected_names, replacements)
                 run_moe_config(
@@ -305,11 +297,10 @@ def main():
                 )
 
             elif cfg_id in ("D2", "D7"):
-                # Disjoint experts without shared basis (D2: k-means groups, D7: variant)
-                from clear_moe.baselines import extract_disjoint_experts, DisjointExpertFFN
+                # Disjoint experts: D2 random groups + random routing, D7 k-means groups + learned router
+                from clear_moe.baselines import extract_disjoint_experts
                 from clear_moe.extraction import _get_module, _get_ffn_weights, _detect_activation
                 replacements = {}
-                cluster_labels_all = {}
                 for name in selected_names:
                     ffn = _get_module(base_model, name)
                     fc1_w, fc1_b, fc2_w, fc2_b = _get_ffn_weights(ffn)
@@ -320,12 +311,17 @@ def main():
                         random_grouping=(cfg_id == "D2"),
                         seed=args.seed,
                     )
-                    cluster_labels_all[name] = labels
+                    if cfg_id == "D2":
+                        module.router = RandomRouter(num_experts)
+                    else:
+                        router = create_router(config, fc1_w.shape[1], num_experts)
+                        module.router, _ = fit_router(router, activations[name], labels, config, device)
                     replacements[name] = module.to(device)
                 replace_ffn_with_moe(model_copy, selected_names, replacements)
                 run_moe_config(
                     cfg_id, lambda: model_copy, eval_loader, device, config,
-                    exp_logger, args.seed, selected_names, num_experts, 0, "none",
+                    exp_logger, args.seed, selected_names, num_experts, 0,
+                    "random" if cfg_id == "D2" else "linear",
                 )
 
             elif cfg_id == "D3":
@@ -339,7 +335,7 @@ def main():
                     act_fn = _detect_activation(ffn)
                     rank = basis_rank or (min(fc2_w.shape) // 2)
                     replacements[name] = extract_global_residual(
-                        fc1_w, fc1_b, fc2_w, rank, act_fn
+                        fc1_w, fc1_b, fc2_w, rank, act_fn, fc2_b
                     ).to(device)
                 replace_ffn_with_moe(model_copy, selected_names, replacements)
                 run_moe_config(
@@ -348,24 +344,14 @@ def main():
                 )
 
             elif cfg_id in ("D4", "D5"):
-                # D4: k-means experts + random routing
-                # D5: k-means experts + random routing (variant)
-                # Use ClearMoEFFN with a trivial random router for D4/D5.
-                import copy as _copy
+                # Random routing; D4's experts are fitted on random token groups, D5's on k-means clusters
                 from clear_moe.moe_builder import build_moe_modules_from_expertized
-
-                class _RandomRouter(nn.Module):
-                    def __init__(self, n):
-                        super().__init__()
-                        self.n = n
-                    def forward(self, x):
-                        idx = torch.randint(0, self.n, (x.shape[0],), device=x.device)
-                        w = torch.ones(x.shape[0], device=x.device)
-                        return idx, w, None
-
-                random_routers = {n: _RandomRouter(num_experts) for n in expertized}
+                experts = expertized if cfg_id == "D5" else extract_all_experts(
+                    base_model, selected, activations, num_experts=num_experts,
+                    shared_basis_rank=basis_rank, device=device, random_grouping=True,
+                )
                 moe_modules = build_moe_modules_from_expertized(
-                    expertized, random_routers, base_model, config
+                    experts, {n: RandomRouter(num_experts) for n in experts}, base_model, config
                 )
                 replace_ffn_with_moe(model_copy, selected_names, moe_modules)
                 run_moe_config(
@@ -375,44 +361,48 @@ def main():
                 )
 
             elif cfg_id in ("D6", "D8"):
-                # D6: k-means experts + learned router (no layer scoring for D6)
-                # D8: same but with composite layer scoring (already applied via selected_names)
+                # Learned router; D6 on the last half, D8 on the layers picked by the composite score
                 from clear_moe.moe_builder import build_moe_modules_from_expertized
-                moe_modules = build_moe_modules_from_expertized(
-                    expertized, routers, base_model, config
-                )
-                replace_ffn_with_moe(model_copy, selected_names, moe_modules)
+                names, experts, fitted = selected_names, expertized, routers
+                if cfg_id == "D8":
+                    chosen = [s for s in composite if s.selected]
+                    names = [s.name for s in chosen]
+                    experts = extract_all_experts(
+                        base_model, chosen, activations, num_experts=num_experts,
+                        shared_basis_rank=basis_rank, device=device,
+                    )
+                    fitted = fit_all_routers(base_model, experts, activations, config, device)
+                moe_modules = build_moe_modules_from_expertized(experts, fitted, base_model, config)
+                replace_ffn_with_moe(model_copy, names, moe_modules)
 
                 # Compute routing stats for logging
                 router_accs = []
                 load_skews = []
-                from clear_moe.router import compute_routing_stats
-                for n in selected_names:
-                    if n in routers and n in expertized:
+                for n in names:
+                    if n in fitted and n in experts:
                         stats = compute_routing_stats(
-                            routers[n], activations[n], device
+                            fitted[n], activations[n], device
                         )
                         load_skews.append(stats.get("load_balance_std", 0))
                         with torch.no_grad():
                             acts = activations[n].to(device)
                             preds = []
                             for i in range(0, acts.shape[0], 2048):
-                                idx_r, _, _ = routers[n](acts[i : i + 2048])
+                                idx_r, _, _ = fitted[n](acts[i : i + 2048])
                                 if idx_r.dim() > 1:
                                     idx_r = idx_r[:, 0]
                                 preds.append(idx_r.cpu())
                             preds_np = torch.cat(preds).numpy()
-                            acc = (preds_np == expertized[n].cluster_labels).mean()
+                            acc = (preds_np == experts[n].cluster_labels).mean()
                             router_accs.append(acc)
 
-                import numpy as np
                 extra = {
                     "load_skew": float(np.mean(load_skews)) if load_skews else -1.0,
                     "router_accuracy": float(np.mean(router_accs)) if router_accs else -1.0,
                 }
                 run_moe_config(
                     cfg_id, lambda: model_copy, eval_loader, device, config,
-                    exp_logger, args.seed, selected_names, num_experts,
+                    exp_logger, args.seed, names, num_experts,
                     basis_rank or -1, "linear", extra,
                 )
 
