@@ -243,6 +243,22 @@ def other_gpu_jobs():
     return [r for r in out.splitlines() if "python" in r.lower() and int(r.split(",")[0]) not in mine]
 
 
+def pin_cores(spec):
+    """Run on these logical CPUs only, e.g. "0-15". Without this, Windows may put a background job on efficiency cores,
+    which launch GPU work about 2.5x slower and so decide the result for small batches."""
+    import ctypes
+    import os
+    first, last = (int(v) for v in spec.split("-"))
+    if hasattr(os, "sched_setaffinity"):
+        os.sched_setaffinity(0, range(first, last + 1))
+        return
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.GetCurrentProcess.restype = ctypes.c_void_p
+    k.SetProcessAffinityMask.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    if not k.SetProcessAffinityMask(k.GetCurrentProcess(), sum(1 << i for i in range(first, last + 1))):
+        raise OSError(f"cannot run on CPUs {spec}: error {ctypes.get_last_error()}")
+
+
 def stage_latency(backbone):
     foreign = other_gpu_jobs()
     bs = BACKBONES[backbone][1]
@@ -293,5 +309,8 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("stage", choices=("cache", "accuracy", "latency"))
     ap.add_argument("--backbone", choices=list(BACKBONES), default="deit_small")
+    ap.add_argument("--cores", help='logical CPUs for timing, e.g. "0-15" for the performance cores of an i7-14700')
     a = ap.parse_args()
+    if a.cores:
+        pin_cores(a.cores)
     stage_cache() if a.stage == "cache" else {"accuracy": stage_accuracy, "latency": stage_latency}[a.stage](a.backbone)

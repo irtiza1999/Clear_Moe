@@ -12,7 +12,7 @@ New numbers: `experiments/gpu_comparison.py`, `experiments/pilot_group_sparsity.
 3. **After the fixes, the method works as described, but saves almost nothing at default ranks.** Accuracy stays within 0.51 pp of dense on all five backbones (p >= 0.13), at 0.97x the FFN arithmetic, and it is still 4-61% slower than dense at batch 32 and 128 (Section 3.3).
 4. **The central finding of the paper reverses.** The shared basis alone loses 0.5-6.6 pp; the residual experts restore it. With small ranks, routing matters on three of five backbones with the last 6 layers, and on four of five with composite-selected layers (three seeds).
 5. **Disjoint experts still lose a lot** when routed correctly: -7.9 pp on DeiT-S and -38.0 pp on DeiT-B.
-6. **There is a promising next step.** Experts that skip neurons run 25% of the neurons in the last 6 layers at +0.05 pp (DeiT-B) and -1.27 pp (DeiT-S) in a pilot (Section 6). **Follow-up: this holds only for classes covered by calibration (Section 6.1).**
+6. **There is a promising next step.** Experts that skip neurons run 25% of the neurons in the last 6 layers at +0.05 pp (DeiT-B) and -1.27 pp (DeiT-S) in a pilot (Section 6). **Follow-up: this holds only for classes covered by calibration (Section 6.1). Static pruning of the same size is about as accurate there and faster (1.23x against 1.15x at batch 128, Section 6.2).**
 
 ## 2. Hardware
 
@@ -99,6 +99,7 @@ Batch 8 mostly measures launch overhead on this GPU. Larger batches show the rea
 - **D7 can beat dense (up to 17% less time on DeiT-B), but its accuracy is unusable** (-38 pp).
 - **The "no routing" rows are the ceiling for any method that keeps 25% of the neurons.** Converting only the last 6 layers gets about half of that saving, so at most about 1.2-1.3x before any routing cost.
 - Batch 1 timings varied by up to 2x between runs and are not reported.
+- **Checked again on the CPU's performance cores (Section 6.2).** The paper's DeiT-S values hold: D6 is 1.53x (paper 1.54x) at batch 8 and 1.11x (1.11x) at batch 128. On efficiency cores, batch 8 would give 1.97x. In the table above, batch 128 and all unrouted rows agree within 0.05; single routed values at batch 32 moved more (DeiT-S fp32: D6 1.28, D7 1.33). At batch 8, repeats of one routed model vary by up to 47%, so small differences there mean nothing.
 <!-- /LATENCY -->
 
 ## 4. Problems found and fixed
@@ -245,33 +246,37 @@ The last two columns use 1,000 held-out training images: calibrate on five class
 - **Equal-size groups (no CPU sync) depend on the batch.** With 25% of the neurons, the change is -0.33 pp in mixed batches but -3.57 pp in batches sorted by class. With 50% it is +0.43 and -0.92 pp.
 - **Not tested:** DeiT-B, more seeds, and calibration images from many classes. Five classes is an extreme case, so ImageNet-1K calibration may do much better.
 
-Reproduce with `python -m experiments.speed_gate test|bias|latency`.
+Reproduce with `python -m experiments.speed_gate test|bias|latency` (add `--cores 0-15` to `latency` on this machine).
 
-### 6.2 Speed gate: time (partial)
+### 6.2 Speed gate: time
 
-**So far, static pruning passes the gate and routing does not.** DeiT-S, last 6 layers, fp16, batch 32, time relative to dense (median of three runs, each between two dense runs). Accuracy is the test-set change in pp, in mixed batches of 64:
+**Routing just meets the target at batch 128, but static pruning is faster and about as accurate, so routing is not worth its cost here.** DeiT-S, last 6 layers. Speedup over dense; the target is 1.15x within 1 pp. Accuracy is the test-set change in pp, in mixed batches of 64:
 
-| Neurons kept | Version | Time | Speedup | Accuracy |
-|---:|---|---:|---:|---:|
-| 25% | **Static pruning, no routing** | 0.81x | **1.24x** | **-0.66** |
-| 25% | 16 experts, one at a time | 2.35x | 0.43x | +0.28 |
-| 25% | 16 experts, equal groups by repeated sorting | 3.69x | 0.27x | -0.33 |
-| 50% | 16 experts, one at a time | 2.22x | 0.45x | +0.54 |
+| Neurons kept | Version | fp16, batch 32 | fp16, batch 128 | fp32, batch 32 | fp32, batch 128 | Accuracy |
+|---:|---|---:|---:|---:|---:|---:|
+| 25% | **Static pruning, no routing** | **1.24x** | **1.23x** | **1.21x** | **1.22x** | **-0.66** |
+| 25% | 4 experts, batched | 1.02x | 1.15x | 1.14x | 1.16x | -0.31 |
+| 25% | 8 experts, batched | 1.02x | 1.15x | 1.14x | 1.17x | -1.78 |
+| 25% | 16 experts, batched | 1.02x | 1.15x | 1.14x | 1.16x | -2.65 |
+| 25% | 16 experts, one at a time | 0.49x | 0.79x | 0.86x | 1.05x | +0.28 |
+| 50% | 16 experts, one at a time | 0.50x | 0.79x | 0.87x | 1.03x | +0.54 |
+| 12.5% | Static pruning, no routing | 1.27x | 1.27x | 1.27x | 1.27x | -1.73 |
+| 12.5% | 4 experts, batched | 1.06x | 1.18x | 1.18x | 1.21x | -2.52 |
+| 12.5% | 16 experts, batched | 1.04x | 1.18x | 1.18x | 1.21x | -3.52 |
 
-Those routed versions run the experts one by one. The planned batched version (one sort, one batched multiplication, router balanced on calibration data) now exists and matches a token-by-token loop, but **is not timed yet**. Its accuracy:
+Median of three runs, each between two dense runs, on the CPU's performance cores. "Batched" uses one sort and one batched multiplication with no CPU sync, and a router balanced on calibration data.
 
-| Neurons kept | Experts | Mixed batches | Batches sorted by class | Against static pruning |
-|---:|---:|---:|---:|---:|
-| 25% | 4 | -0.31 | -2.22 | +0.36 (p = 0.33) |
-| 25% | 8 | -1.78 | -6.70 | -1.12 (p = 0.004) |
-| 25% | 16 | -2.65 | -8.69 | -1.99 (p < 0.001) |
-| 12.5% | 4 | -2.52 | -4.66 | -0.79 (p = 0.024) |
-| 12.5% | 16 | -3.52 | -12.41 | -1.78 (p < 0.001) |
+**The only routed version that passes is 4 experts with 25% of the neurons, at batch 128.**
+- **Speed:** 1.152x in fp16 and 1.162x in fp32, so there is almost no margin. At batch 32 it misses the target.
+- **Accuracy at the timed batch size:** -0.25 to -0.46 pp over three image orders at batch 128 (each p >= 0.27). The sampling error is about +/-0.8 pp, so a true loss slightly above 1 pp is not excluded.
+- **Batches sorted by class:** -2.22 pp, because equal groups push tokens to experts that were not fitted for them. With 16 experts this reaches -8.69 pp.
+- **Classes missing from calibration:** -18.1 pp, against -22.1 pp for static pruning (1,000 held-out images). Both are unusable there.
 
-- **The batched version has no accuracy advantage over static pruning.** Equal groups push tokens to experts that were not fitted for them, and more experts make this worse.
-- **It cannot be faster than static pruning with the same neurons,** which does the same multiplications without routing.
-- **Not measured:** batch 128, fp32 and every batched version. Another GPU job started during the first run.
-- The static result has the same limit as the rest: -22 pp on classes missing from calibration.
+**It fails the condition in `speed_gate.py` that routing must be more accurate than static pruning of the same size.** The difference at batch 128 is +0.20 to +0.41 pp (p >= 0.25). Batched versions with more experts are significantly worse than static pruning (p <= 0.004). The versions that run experts one at a time are the most accurate, but reach at most 1.05x.
+
+**Why routing cannot win here:** static pruning does the same multiplications without routing, so it is the speed limit for any routed version with the same neurons. Routing has to earn its cost in accuracy, and on ten well-calibrated classes static pruning leaves only 0.66 pp to recover.
+
+**CPU cores decide small-batch timings.** Windows can move a background job to the efficiency cores of this i7-14700, where launching the same GPU work takes about 2.5x longer. In fp16 at batch 32, static pruning then measures 0.98x in place of 1.25x. Use `--cores 0-15` for timings on this machine. The paper's DeiT-S timings and Section 3.3 were checked again on the performance cores (see Section 3.3).
 
 
 ## 7. Plan
@@ -283,7 +288,7 @@ This is a real gap. [D2DMoE](https://arxiv.org/html/2310.04361v4) reports up to 
 | Step | Work | Done when |
 |---|---|---|
 | 1. Repair | **Code, tests, README and paper done.** Left: ADE20K run | Paper matches the corrected results |
-| 2. Speed gate | Build the group-expert FFN that skips fc1 and fc2 work: fixed-capacity routing with no CPU sync, batched GEMM over groups, fp16 | **At least 1.15x faster than dense at batch 32 or more, within 1 pp.** If it fails, stop and write up why. The ceiling for 25% of neurons in the last 6 layers is about 1.2-1.3x, so routing must be almost free. **Status: static pruning passes on calibrated classes; routing has not passed, batched timing pending (Sections 6.1-6.2)** |
+| 2. Speed gate | Build the group-expert FFN that skips fc1 and fc2 work: fixed-capacity routing with no CPU sync, batched GEMM over groups, fp16 | **At least 1.15x faster than dense at batch 32 or more, within 1 pp.** If it fails, stop and write up why. The ceiling for 25% of neurons in the last 6 layers is about 1.2-1.3x, so routing must be almost free. **Status: done. Routing with 4 experts just meets this target at batch 128 (1.15x, -0.3 pp) but not at batch 32, and does not beat static pruning, which passes at both. Both fail on classes missing from calibration (Sections 6.1-6.2)** |
 | 3. ImageNet-1K | 50,000 validation images, DeiT-S/B and ViT-S/B, 3 calibration seeds, paired tests | Accuracy-latency curves for each backbone |
 | 4. Layer budget | Give each layer its own share of neurons, using measured per-layer damage in place of the current score | Beats "last 6 layers" at equal latency |
 | 5. Hardware study | Same code on the GTX 960 and this GPU: fp32/fp16, batch 1-128, energy per image, measured roofline | Shows where routing starts to pay off on each GPU |

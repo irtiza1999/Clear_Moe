@@ -29,7 +29,7 @@ from clear_moe.moe_builder import build_moe_modules_from_expertized
 from clear_moe.router import RandomRouter, compute_routing_stats, fit_all_routers
 from clear_moe.scoring import score_layers, select_layers
 from experiments.gpu_comparison import (
-    BACKBONES, CACHE, CFG, DATA, OUT as MAIN_OUT, _raw_transform, build, load_base, mcnemar, norm, other_gpu_jobs, predict, set_seed,
+    BACKBONES, CACHE, CFG, DATA, OUT as MAIN_OUT, _raw_transform, build, load_base, mcnemar, norm, other_gpu_jobs, pin_cores, predict, set_seed,
 )
 from experiments.run_layer_ablation import LAYER_POLICIES, apply_random_layer_selection
 
@@ -285,7 +285,10 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("study", choices=("policies", "sweeps", "calib", "backbone", "bias", "timing"))
     ap.add_argument("--backbone", choices=list(BACKBONES), default="deit_small")
+    ap.add_argument("--cores", help='logical CPUs for timing, e.g. "0-15" for the performance cores of an i7-14700')
     a = ap.parse_args()
+    if a.cores:
+        pin_cores(a.cores)
     OUT.mkdir(parents=True, exist_ok=True)
     if a.study == "timing":
         timing()

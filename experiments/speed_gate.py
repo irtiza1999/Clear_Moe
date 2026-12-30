@@ -8,7 +8,7 @@ and more accurate than static pruning of the same size (num_experts=1), which is
   python -m experiments.speed_gate tune    --backbone deit_small   # sweep on those images, never on the test set
   python -m experiments.speed_gate test    --backbone deit_small --configs E8:k25:last6:grouped ...
   python -m experiments.speed_gate bias    --backbone deit_small --configs ...   # calibrate on 5 classes, test on the other 5
-  python -m experiments.speed_gate latency --backbone deit_small   # needs the GPU to itself; run test first
+  python -m experiments.speed_gate latency --backbone deit_small --cores 0-15   # needs the GPU to itself; run test first
 """
 import argparse
 import copy
@@ -23,7 +23,7 @@ import torch
 from clear_moe.metrics import IMAGENETTE_TO_IMAGENET
 from clear_moe.models import get_ffn_layers
 from clear_moe.skip_experts import fit_skip_experts
-from experiments.gpu_comparison import CACHE, CFG, DATA, SEED, _raw_transform, load_base, mcnemar, norm, other_gpu_jobs, set_seed
+from experiments.gpu_comparison import CACHE, CFG, DATA, SEED, _raw_transform, load_base, mcnemar, norm, other_gpu_jobs, pin_cores, set_seed
 
 OUT = Path("outputs/speed_gate")
 LAYERS = {"last4": range(8, 12), "last6": range(6, 12), "last8": range(4, 12), "last10": range(2, 12), "all12": range(12)}
@@ -140,7 +140,7 @@ def stage_bias(backbone, specs, ridges):
     json.dump(rows, open(OUT / backbone / "bias.json", "w"), indent=1)
 
 
-def stage_latency(backbone, batch_sizes=(128, 32), max_wait=60):
+def stage_latency(backbone, batch_sizes=(128, 32), max_wait=60, cores=None):
     """p50 with synchronisation; each value lies between two dense runs that must match the fastest dense run within 5%."""
     foreign = other_gpu_jobs()
     if foreign:
@@ -192,7 +192,7 @@ def stage_latency(backbone, batch_sizes=(128, 32), max_wait=60):
                 rows.append(dict(model=c, dtype=str(dtype)[6:], bs=bs, dense_ms=best, rel_time=float(np.median(v)), lo=min(v), hi=max(v)))
                 print(f"{backbone} {str(dtype)[6:]} b{bs:<4d} {c:28s} {np.median(v):.3f}x the time ({min(v):.3f}-{max(v):.3f})  speedup {1 / np.median(v):.2f}", flush=True)
             foreign = other_gpu_jobs()
-            json.dump(dict(valid=not foreign, foreign=foreign, retries=waited, rows=rows), open(OUT / backbone / "latency.json", "w"), indent=1)
+            json.dump(dict(cores=cores, valid=not foreign, foreign=foreign, retries=waited, rows=rows), open(OUT / backbone / "latency.json", "w"), indent=1)
             if foreign:
                 raise SystemExit(f"Another GPU job started, the last batch size is not valid: {foreign}")
     print("VALID", f"retries {waited}, {time.time() - start:.0f}s")
@@ -204,11 +204,14 @@ if __name__ == "__main__":
     ap.add_argument("--backbone", default="deit_small")
     ap.add_argument("--configs", nargs="+", default=[])
     ap.add_argument("--ridge", nargs="+", type=float, default=[0.1])
+    ap.add_argument("--cores", help='logical CPUs for timing, e.g. "0-15" for the performance cores of an i7-14700')
     a = ap.parse_args()
+    if a.cores:
+        pin_cores(a.cores)
     if a.stage == "cache":
         stage_cache()
     elif a.stage == "latency":
-        stage_latency(a.backbone)
+        stage_latency(a.backbone, cores=a.cores)
     else:
         torch.cuda.set_per_process_memory_fraction(0.18)  # at most ~2.9 GB: safe next to another job
         (OUT / a.backbone).mkdir(parents=True, exist_ok=True)
