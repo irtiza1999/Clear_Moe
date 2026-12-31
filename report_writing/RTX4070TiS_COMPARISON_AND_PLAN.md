@@ -13,6 +13,7 @@ New numbers: `experiments/gpu_comparison.py`, `experiments/pilot_group_sparsity.
 4. **The central finding of the paper reverses.** The shared basis alone loses 0.5-6.6 pp; the residual experts restore it. With small ranks, routing matters on three of five backbones with the last 6 layers, and on four of five with composite-selected layers (three seeds).
 5. **Disjoint experts still lose a lot** when routed correctly: -7.9 pp on DeiT-S and -38.0 pp on DeiT-B.
 6. **There is a promising next step.** Experts that skip neurons run 25% of the neurons in the last 6 layers at +0.05 pp (DeiT-B) and -1.27 pp (DeiT-S) in a pilot (Section 6). **Follow-up: this holds only for classes covered by calibration (Section 6.1). Static pruning of the same size is about as accurate there and faster (1.23x against 1.15x at batch 128, Section 6.2).**
+7. **ImageNet-1K gives a different picture (DeiT-S, Section 6.3).** Routing beats static pruning of the same size by 4.4-5.6 pp, but at equal speed it is at best about level, and no version is both within 1 pp of dense and 1.15x faster.
 
 ## 2. Hardware
 
@@ -278,6 +279,50 @@ Median of three runs, each between two dense runs, on the CPU's performance core
 
 **CPU cores decide small-batch timings.** Windows can move a background job to the efficiency cores of this i7-14700, where launching the same GPU work takes about 2.5x longer. In fp16 at batch 32, static pruning then measures 0.98x in place of 1.25x. Use `--cores 0-15` for timings on this machine. The paper's DeiT-S timings and Section 3.3 were checked again on the performance cores (see Section 3.3).
 
+### 6.3 ImageNet-1K: DeiT-S
+
+**On 1,000 classes, routing is far more accurate than static pruning of the same size, but at equal speed it is at best about level with it.** No version tested is within 1 pp of dense. All 50,000 validation images, three calibration draws (seeds 42, 123, 456) from 13,074 training images, evaluated in batches of 128. The dense model scores 79.84 (published: 79.86). Settings were chosen on 4,358 other training images.
+
+**Planned test.** Last 6 layers, mean change from dense in pp. Every difference has the same sign in all three draws, each with p < 0.001:
+
+| Comparison | Calibration images | Static pruning | 4 experts, batched | Difference |
+|---|---:|---:|---:|---:|
+| Same size: 25% of the neurons | 200 | -14.39 | -9.99 | **+4.40** |
+| Same size: 25% of the neurons | 4,000 | -13.08 | -7.52 | **+5.57** |
+| Planned speed match: static 50%, experts 25% | 200 | -8.22 | -9.99 | -1.78 |
+| Planned speed match: static 50%, experts 25% | 4,000 | -6.56 | -7.52 | -0.96 |
+| Planned speed match: static 75%, experts 50% | 200 | -4.15 | -5.40 | -1.25 |
+| Planned speed match: static 75%, experts 50% | 4,000 | -2.82 | -3.28 | -0.46 |
+
+The same-size rule was fixed before any ImageNet result, and routing passes it. The speed-matched pairs were added after the development results and before any converted model saw the validation set. Routing loses all of them, but at batch 128 their times still differ by up to 2% of the dense time, so they do not settle the question.
+
+**Follow-up at equal speed**, chosen after seeing the results above. Static pruning can also keep more neurons or convert fewer layers. Its best accuracy at the time of each routed version is interpolated between nine measured static versions and dense (`experiments/imagenet_frontier.py`). Routed minus static, in pp, mean of three draws:
+
+| 4 experts, batched | Calibration images | fp16, batch 128 | fp16, batch 32 | fp32, batch 128 | fp32, batch 32 |
+|---|---:|---:|---:|---:|---:|
+| Last 6 layers, 25% | 200 | -0.84 | -8.57 | -0.15 | +0.26 |
+| Last 6 layers, 25% | 4,000 | -0.01 | -6.45 | +0.68 | +1.10 |
+| Last 4 layers, 25% | 200 | -0.46 | -3.77 | -0.18 | -0.04 |
+| Last 4 layers, 25% | 4,000 | -0.06 | -2.93 | +0.20 | +0.37 |
+| Last 6 layers, 50% | 200 | -3.09 | -5.40 | -1.90 | -1.89 |
+| Last 6 layers, 50% | 4,000 | -1.39 | -3.28 | -0.30 | -0.28 |
+| Last 4 layers, 50% | 200 | -1.25 | -2.99 | -0.43 | -0.61 |
+| Last 4 layers, 50% | 4,000 | -0.88 | -2.19 | -0.04 | -0.19 |
+
+- **In fp16, the faster mode (about 3x), routing never wins.** At batch 32 it is well behind, because launching the extra GPU work costs too much there.
+- **The gains in fp32 are not firm.** Near the fastest versions, 1% of the dense time is worth up to 2 pp, and the two timing runs alone move single fp32 values by up to 1.1 pp. The version with the largest gain also loses 7.5 pp against dense.
+- **More calibration images help routing more than static pruning:** from 200 to 4,000 images, 4 experts gain 2.5 pp and static pruning 1.3 pp (last 6 layers, 25%).
+- **16 experts run one at a time are the most accurate** (-3.92 pp with 25% of the neurons in the last 6 layers, 4,000 images), but slower than dense in fp16. In fp32 at batch 128, with 4,000 images, they are within 0.5 pp of static pruning at equal speed.
+- **Best static trade-offs** (4,000 images, fp16, batch 128): 1.05x at -1.60 pp (last 4 layers, 75%), 1.09x at -3.06 pp (last 4, 50%), 1.14x at -5.03 pp (last 4, 25%). Nothing reaches 1.15x within 1 pp.
+- **Imagenette was too easy.** The same 25% versions lost only 0.3 to 0.7 pp there (Section 6.2).
+- **Classes without a calibration image lose much more.** With 200 images: -4.56 pp on covered classes and -11.20 pp on the others for 4 experts with 25%, and -8.45 and -15.72 pp for static pruning.
+
+Timing: mean of two runs on a quiet PC, performance cores only. For static and batched versions they agree within 0.011 of the dense time. An earlier run was discarded because other programs were using the CPU, which made the routed versions up to 1.6x slower.
+
+Limits: one model, one GPU, one way to fit and to dispatch. The other three backbones, low-rank fc2 and unspecialised experts (D4) are not tested on ImageNet yet.
+
+Reproduce with `python -m experiments.imagenet_gate download|cache|dense|tune|test|time` and `python -m experiments.imagenet_frontier`.
+
 
 ## 7. Plan
 
@@ -289,7 +334,7 @@ This is a real gap. [D2DMoE](https://arxiv.org/html/2310.04361v4) reports up to 
 |---|---|---|
 | 1. Repair | **Code, tests, README and paper done.** Left: ADE20K run | Paper matches the corrected results |
 | 2. Speed gate | Build the group-expert FFN that skips fc1 and fc2 work: fixed-capacity routing with no CPU sync, batched GEMM over groups, fp16 | **At least 1.15x faster than dense at batch 32 or more, within 1 pp.** If it fails, stop and write up why. The ceiling for 25% of neurons in the last 6 layers is about 1.2-1.3x, so routing must be almost free. **Status: done. Routing with 4 experts just meets this target at batch 128 (1.15x, -0.3 pp) but not at batch 32, and does not beat static pruning, which passes at both. Both fail on classes missing from calibration (Sections 6.1-6.2)** |
-| 3. ImageNet-1K | 50,000 validation images, DeiT-S/B and ViT-S/B, 3 calibration seeds, paired tests | Accuracy-latency curves for each backbone |
+| 3. ImageNet-1K | 50,000 validation images, DeiT-S/B and ViT-S/B, 3 calibration seeds, paired tests | Accuracy-latency curves for each backbone. **Status: DeiT-S done (Section 6.3). Routing wins at equal size, not at equal speed. Left: DeiT-B, ViT-S, ViT-B and the low-rank and D4 baselines** |
 | 4. Layer budget | Give each layer its own share of neurons, using measured per-layer damage in place of the current score | Beats "last 6 layers" at equal latency |
 | 5. Hardware study | Same code on the GTX 960 and this GPU: fp32/fp16, batch 1-128, energy per image, measured roofline | Shows where routing starts to pay off on each GPU |
 | 6. Breadth | ViT-L or DINOv2, then ADE20K segmentation (the script exists) | Trend holds beyond classification |
@@ -298,4 +343,4 @@ Step 2 comes before the expensive work because it decides whether the project ha
 
 **Drop:** the simulated multi-GPU scaling, more router types for the current experts, and the 800 GB/s projection.
 
-**Needed from you:** ImageNet-1K access (a gated Hugging Face dataset), and the GTX 960 if it is still available.
+**Needed from you:** the GTX 960 if it is still available. ImageNet-1K access is in place.

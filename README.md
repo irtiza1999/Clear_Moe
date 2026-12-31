@@ -129,6 +129,19 @@ python -m experiments.summarize_bias
 
 ImageNet evaluation streams the validation set in order with checkpoint-specific preprocessing. Each controlled draw uses the same total of 200 calibration images, balanced over 10, 50 or 200 training classes. The random draw is uniform over training images. None of these draws uses validation images. Check the dense baseline before running the full grid. These flags apply to the new experiment script. The legacy `deit_s_imagenet.yaml` and `deit_b_imagenet.yaml` now also request ImageNet explicitly. For Imagenette use `imagenette_deit_s_direct.yaml` or `imagenette_deit_b.yaml`.
 
+### Routing against static pruning on ImageNet-1K
+
+`experiments/imagenet_gate.py` needs only the validation set and four training files (8.7 GB) from the gated `ILSVRC/imagenet-1k` repository on Hugging Face. Accept the terms there, run `hf auth login`, install `pyarrow`, then:
+
+```powershell
+python -m experiments.imagenet_gate download
+python -m experiments.imagenet_gate cache
+python -m experiments.imagenet_gate dense --backbone deit_small
+python -m experiments.imagenet_gate tune --backbone deit_small
+```
+
+`dense` must match the published accuracy before anything else is run. `tune` uses training images only. `test` uses the validation set and needs the settings chosen with `tune`. `time` measures speed on an otherwise idle PC, and `python -m experiments.imagenet_frontier` compares routing with static pruning at equal speed. Results are in [Section 6.3 of the report](report_writing/RTX4070TiS_COMPARISON_AND_PLAN.md).
+
 ### Outputs
 
 Under `outputs/calibration_bias/<dataset>/<backbone>/n<budget>/`, `dense.npz` stores validation paths, target IDs, preprocessing metadata and dense top-five predictions. Each fit saves aligned top-five predictions, seed, fold, training paths and covered class IDs. Load with `numpy.load` without pickle. The summarizer writes CSVs under `outputs/calibration_bias/`.
